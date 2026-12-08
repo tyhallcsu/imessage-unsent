@@ -33,16 +33,18 @@
     {
       "id": 5,
       "task": "GUI Compact all can force-compact failed archives",
-      "status": "in_review",
+      "status": "done",
       "lane": "imu-b-gui-compact",
-      "pr": 202
+      "pr": 202,
+      "merge": "2cf3f72"
     },
     {
       "id": 6,
       "task": "Group duplicate retries; show failure reason",
-      "status": "in_review",
+      "status": "done",
       "lane": "imu-b-gui-compact",
-      "pr": 202
+      "pr": 202,
+      "merge": "2cf3f72"
     },
     {
       "id": 7,
@@ -121,12 +123,16 @@
     {
       "id": 24,
       "task": "recover.sh: record wal_history_scanned + wal_buffer_miss category",
-      "status": "pending"
+      "status": "in_review",
+      "pr": 203,
+      "lane": "imu-f-recover-diag"
     },
     {
       "id": 25,
       "task": "wal_extract.py: read text from attributedBody; exact-length inline text",
-      "status": "pending"
+      "status": "in_review",
+      "pr": 204,
+      "lane": "imu-g-wal-extract"
     },
     {
       "id": 26,
@@ -137,12 +143,16 @@
     {
       "id": 27,
       "task": "recover.sh: classify U+FFFC-only WAL hits as attachment_only (was 'unknown')",
-      "status": "pending"
+      "status": "in_review",
+      "pr": 203,
+      "lane": "imu-f-recover-diag"
     },
     {
       "id": 28,
       "task": "recover.sh --work with chat.db but no -wal/-shm fails (sqlite error 14); open snapshot immutable",
-      "status": "pending"
+      "status": "in_review",
+      "pr": 203,
+      "lane": "imu-f-recover-diag"
     },
     {
       "id": 29,

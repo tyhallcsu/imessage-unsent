@@ -35,7 +35,7 @@ everything** — this file is a lead, not a fact.
 - Side effect to avoid: running recover.sh with an empty `--work` dir quits Messages.app to snapshot. It was reopened immediately.
 - Merged: #198 docs/disk-usage.md (`14f47e7`).
 
-**Merged 2026-12-08:** #200 daemon fix (`2b91305`), #199 disk usage + App Doctor (`f6f174b`). #201 replaced by #202 (cherry-pick onto main, no force-push), in review.
+**Merged 2026-12-08:** #200 daemon fix (`2b91305`), #199 disk usage + App Doctor (`f6f174b`). #201 replaced by #202 (cherry-pick onto main, no force-push), merged `2cf3f72`. Wave 2: #203 recover.sh diagnosis (items 24/27/28), #204 WAL extractor attributedBody + exact-length (item 25), in review.
 **Installed:** `make daemon-install` from `f6f174b`. imu-watcher 0.6.2, built 02:39. Full Disk Access re-toggled; 09:43 UTC restart shows no authorization errors and a fresh wal-history snapshot.
 
 **After merge:** run `make daemon-install`, re-toggle Full Disk Access for `imu-watcher`, then unsend a test message and expect exactly 1 small archive. Dashboard source: `docs/dashboard/index.html`. Machine-readable state: `progress.json`.
