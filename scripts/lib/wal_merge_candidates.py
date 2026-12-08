@@ -4,7 +4,9 @@ wal-history/ buffer (issue #67) into a single JSON array on stdout.
 
 Each candidate is tagged with the source filename so the recovery report can
 distinguish "found in the live WAL" from "found in a snapshot taken N seconds
-before the retract." Identical text payloads are deduped (first source wins).
+before the retract", and with `text_source` ("text" or "attributedBody")
+naming the message column it was decoded from. Identical text payloads are
+deduped (first source wins).
 """
 
 from __future__ import annotations
@@ -42,7 +44,8 @@ def main() -> int:
     merged: list[dict] = []
     for path, label in sources:
         try:
-            for offset, text in extract_candidates(path, args.guid):
+            for candidate in extract_candidates(path, args.guid):
+                offset, text = candidate
                 # Full-text dedup (F-L8): a live-WAL candidate must not
                 # suppress a DIFFERENT history-buffer text sharing its
                 # 120-char prefix.
@@ -55,6 +58,9 @@ def main() -> int:
                     "text": text,
                     "text_b64": base64.b64encode(text.encode("utf-8")).decode("ascii"),
                     "source": label,
+                    # Which message column the text came from: "text" or
+                    # "attributedBody". Additive; older readers ignore it.
+                    "text_source": candidate.text_source,
                 })
         except OSError:
             continue

@@ -9,9 +9,11 @@ set -uo pipefail
 
 # imu_extract_from_wal <wal_path> <guid>
 #
-# Searches <wal_path> for byte occurrences of <guid> (36-byte ASCII), and for
-# each occurrence extracts the bytes immediately following until the typedstream
-# magic (b'\x04\x0bstreamtyped'). Returns TSV on stdout:
+# Searches <wal_path> for byte occurrences of <guid> (36-byte ASCII). For each
+# message-row hit it extracts the inline `text` column (exact length from the
+# SQLite record header when it can be located, else the bytes up to the
+# typedstream magic b'\x04\x0bstreamtyped') and the NSString inside
+# `attributedBody`. Returns TSV on stdout:
 #   <wal_offset>\t<text_length>\t<text>
 # One line per distinct candidate. Empty stdout = no candidates.
 #
