@@ -46,6 +46,27 @@ public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
     }
   }
 
+  /// Lower-case clause for a one-line History row: "Not recoverable — <this>".
+  /// `displayMessage` is the full sentence for the tooltip and detail view.
+  public var shortReason: String {
+    switch self {
+    case .walCheckpointed:
+      return "erased before capture"
+    case .unknownHandle:
+      return "sender not found"
+    case .notInLocalWAL:
+      return "never reached this Mac"
+    case .attachmentOnly:
+      return "attachment only, no text"
+    case .predatesMonitoring:
+      return "sent before monitoring started"
+    case .scriptError:
+      return "recovery script failed"
+    case .unknown:
+      return "cause unknown"
+    }
+  }
+
   public var actionableHint: String? {
     switch self {
     case .walCheckpointed:
