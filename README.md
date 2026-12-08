@@ -613,8 +613,15 @@ echo '{"op":"status"}' | nc -U ~/Library/Application\ Support/imessage-unsent/da
 echo '{"op":"recent","limit":3}' | nc -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
 # {"ok":true,"recoveries":[{"archive_path":"...","detected_at":"...","error":null,
 #  "handle":"+15551234567","id":"2026-04-30T120000Z-101","recovered":true,"rowid":101,
-#  "text":"the recovered message text"}, ...]}
+#  "text":"the recovered message text","guid":"...","failure_category":null,
+#  "compaction_state":null}, ...]}
+
+# drop the chat.db snapshot family from one archive (keeps recovered text + manifest)
+echo '{"op":"compact","id":"2026-04-30T120000Z-101"}' | nc -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
+# {"bytes_reclaimed":1153433600,"compacted":"2026-04-30T120000Z-101","ok":true,"removed_files":[...]}
 ```
+
+`compact` refuses an archive that recovered no text (`"code":"no_recovered_text"`) — its snapshot is the only evidence left. Add `"force":true` (a JSON boolean; anything else is `bad_request`) to reclaim it anyway; the History window's **Compact all** only does this after a second, explicit confirmation. `recent` entries carry the message `guid` (retries of one unsend share it, and the History window shows them as one row) and the `failure_category` for archives that recovered nothing.
 
 Wire format: newline-delimited JSON, one request → one response → server closes the connection. Legacy plaintext `ping` is still accepted for one release.
 

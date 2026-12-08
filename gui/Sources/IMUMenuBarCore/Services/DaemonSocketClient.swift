@@ -9,7 +9,15 @@ public protocol DaemonControlClienting: DaemonPinging {
   func status() -> DaemonStatusInfo?
   func recent(limit: Int) -> [ArchiveHistoryEntryDTO]
   func delete(id: String) -> Bool
-  func compact(id: String) -> CompactResult
+  /// `force: true` also reclaims archives that recovered no text — the daemon
+  /// refuses those otherwise (#172). Only send it after explicit user consent.
+  func compact(id: String, force: Bool) -> CompactResult
+}
+
+public extension DaemonControlClienting {
+  func compact(id: String) -> CompactResult {
+    compact(id: id, force: false)
+  }
 }
 
 public struct CompactResult: Equatable {
@@ -78,9 +86,14 @@ public final class DaemonControlClient: DaemonControlClienting {
     return (response["ok"] as? Bool) == true
   }
 
-  public func compact(id: String) -> CompactResult {
+  public func compact(id: String, force: Bool = false) -> CompactResult {
     guard !id.isEmpty else { return CompactResult(ok: false, errorMessage: "empty id") }
-    let payload: [String: Any] = ["op": "compact", "id": id]
+    var payload: [String: Any] = ["op": "compact", "id": id]
+    // Omitted rather than sent as false so an older daemon sees the exact
+    // request it always did.
+    if force {
+      payload["force"] = true
+    }
     guard let response = sendRequest(payload) else {
       return CompactResult(ok: false, errorMessage: "no response from daemon")
     }

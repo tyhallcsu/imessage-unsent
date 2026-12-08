@@ -523,7 +523,7 @@ final class StubDaemonControlClient: DaemonControlClienting {
     return deleteResult
   }
 
-  func compact(id _: String) -> CompactResult {
+  func compact(id _: String, force _: Bool) -> CompactResult {
     CompactResult(ok: false, errorMessage: "stub")
   }
 }

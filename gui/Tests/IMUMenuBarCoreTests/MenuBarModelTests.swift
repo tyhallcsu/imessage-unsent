@@ -295,7 +295,7 @@ private final class StubArchiveDeleter: ArchiveDeleting {
 private struct StubArchiveCompactor: ArchiveCompacting {
   let result: CompactResult
 
-  func compactArchive(id _: String) -> CompactResult {
+  func compactArchive(id _: String, force _: Bool) -> CompactResult {
     result
   }
 }
@@ -386,10 +386,67 @@ extension MenuBarModelTests {
 private struct StubFlakyCompactor: ArchiveCompacting {
   let failingIds: Set<String>
 
-  func compactArchive(id: String) -> CompactResult {
+  func compactArchive(id: String, force _: Bool) -> CompactResult {
     if failingIds.contains(id) {
       return CompactResult(ok: false, errorMessage: "synthetic failure")
     }
     return CompactResult(ok: true, bytesReclaimed: 1024)
+  }
+}
+
+// MARK: - Force + grouped delete/compact
+
+private final class RecordingCompactor: ArchiveCompacting {
+  private(set) var calls: [(id: String, force: Bool)] = []
+  private let lock = NSLock()
+
+  func compactArchive(id: String, force: Bool) -> CompactResult {
+    lock.lock()
+    calls.append((id, force))
+    lock.unlock()
+    return CompactResult(ok: true, bytesReclaimed: 10)
+  }
+}
+
+extension MenuBarModelTests {
+  func testCompactAllInBackgroundPassesForceThrough() async {
+    let compactor = RecordingCompactor()
+    let model = MenuBarModel(pinger: StubPinger(isUp: true), archiveCompactor: compactor)
+
+    _ = await model.compactAllInBackground(ids: ["a"])
+    _ = await model.compactAllInBackground(ids: ["b"], force: true)
+
+    XCTAssertEqual(compactor.calls.map(\.id), ["a", "b"])
+    XCTAssertEqual(compactor.calls.map(\.force), [false, true])
+  }
+
+  func testGroupedCompactAppliesToEveryArchiveAndSumsBytes() {
+    let compactor = RecordingCompactor()
+    let model = MenuBarModel(pinger: StubPinger(isUp: true), archiveCompactor: compactor)
+
+    let result = model.compact(ids: ["a", "b", "c"], force: true)
+
+    XCTAssertTrue(result.ok)
+    XCTAssertEqual(result.bytesReclaimed, 30)
+    XCTAssertEqual(compactor.calls.map(\.id), ["a", "b", "c"])
+    XCTAssertTrue(compactor.calls.allSatisfy(\.force))
+  }
+
+  func testGroupedDeleteAppliesToEveryArchive() {
+    let deleter = StubArchiveDeleter(succeed: true)
+    let model = MenuBarModel(pinger: StubPinger(isUp: true), archiveDeleter: deleter)
+
+    XCTAssertTrue(model.delete(ids: ["a", "b", "c"]))
+    XCTAssertEqual(deleter.deletedIds, ["a", "b", "c"])
+    XCTAssertNil(model.lastActionError)
+  }
+
+  func testGroupedDeleteReportsPartialFailure() {
+    let deleter = StubArchiveDeleter(succeed: false)
+    let model = MenuBarModel(pinger: StubPinger(isUp: true), archiveDeleter: deleter)
+
+    XCTAssertFalse(model.delete(ids: ["a", "b"]))
+    XCTAssertEqual(deleter.deletedIds, ["a", "b"], "a failure must not stop the remaining deletes")
+    XCTAssertEqual(model.lastActionError, "Delete failed for 2 of 2 archives.")
   }
 }

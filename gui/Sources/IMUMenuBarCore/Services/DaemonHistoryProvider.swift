@@ -38,9 +38,7 @@ public struct DaemonHistoryProvider: RecoveryHistoryProviding {
   }
 
   func mapEntry(_ entry: ArchiveHistoryEntryDTO) -> RecoverySummary {
-    let title = entry.text?.isEmpty == false
-      ? entry.text!
-      : (entry.error.flatMap { $0.isEmpty ? nil : $0 } ?? "(text not recoverable)")
+    let title = entry.historyTitle
     let detail = "\(entry.handle) · \(formatRelative(entry.detectedAt))"
     return RecoverySummary(
       title: title,
