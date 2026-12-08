@@ -308,6 +308,16 @@ public final class DefaultHealthChecker: HealthChecking {
   private let notifications: NotificationPermissionProbing
   private let launchctl: LaunchctlProbing
   private let configLoader: (URL) -> SettingsConfig?
+  private let storage: StorageProbing
+  private let daemonVersionProbe: DaemonVersionProbing
+  private let expectedDaemonVersion: String?
+
+  /// Archive storage thresholds (allocated bytes, decimal GB to match the
+  /// History window's `ByteCountFormatter`).
+  public static let archiveStorageWarnBytes: Int64 = 2_000_000_000
+  public static let archiveStorageFailBytes: Int64 = 10_000_000_000
+  /// Free space on the archives volume below which App Doctor warns.
+  public static let freeDiskWarnBytes: Int64 = 10_000_000_000
 
   public init(
     paths: HealthCheckPaths = .defaults(),
@@ -316,7 +326,10 @@ public final class DefaultHealthChecker: HealthChecking {
     notifications: NotificationPermissionProbing = DefaultNotificationProbe(),
     launchctl: LaunchctlProbing = DefaultLaunchctlProbe(),
     launchctlServiceTarget: String = DefaultHealthChecker.defaultLaunchctlServiceTarget(),
-    configLoader: @escaping (URL) -> SettingsConfig? = DefaultHealthChecker.defaultConfigLoader
+    configLoader: @escaping (URL) -> SettingsConfig? = DefaultHealthChecker.defaultConfigLoader,
+    storage: StorageProbing = DefaultStorageProbe(),
+    daemonVersionProbe: DaemonVersionProbing = DefaultDaemonVersionProbe(),
+    expectedDaemonVersion: String? = DefaultHealthChecker.bundledDaemonVersion()
   ) {
     self.paths = paths
     self.daemon = daemon
@@ -325,6 +338,22 @@ public final class DefaultHealthChecker: HealthChecking {
     self.launchctl = launchctl
     self.launchctlServiceTarget = launchctlServiceTarget
     self.configLoader = configLoader
+    self.storage = storage
+    self.daemonVersionProbe = daemonVersionProbe
+    self.expectedDaemonVersion = expectedDaemonVersion
+  }
+
+  /// The daemon version this app build expects. Release builds stamp the
+  /// release version into `CFBundleShortVersionString`, and the release
+  /// workflow refuses to tag unless `imuDaemonVersion` matches it, so the
+  /// app's own version is the expected daemon version. Unbundled `swift run`
+  /// builds have no stamp and return nil (the check then reports info).
+  public static func bundledDaemonVersion(bundle: Bundle = .main) -> String? {
+    guard let short = bundle.infoDictionary?["CFBundleShortVersionString"] as? String,
+          DaemonVersion.parse(short) != nil else {
+      return nil
+    }
+    return short
   }
 
   /// `gui/<uid>/com.imu.watcher` — matches `scripts/install-daemon.sh`.
@@ -360,11 +389,14 @@ public final class DefaultHealthChecker: HealthChecking {
     checks.append(checkRecoveryScripts(paths: resolved))
     checks.append(checkDaemonRunning(paths: resolved, pong: pong))
     checks.append(checkDaemonStatus(status: status, pong: pong))
+    checks.append(checkDaemonVersion(paths: resolved))
     checks.append(checkFullDiskAccess(paths: resolved))
     checks.append(checkDaemonFullDiskAccess(status: status, pong: pong, paths: resolved))
     checks.append(checkDataDir(paths: resolved))
     checks.append(checkArchiveDir(paths: resolved))
     checks.append(checkSocketExists(paths: resolved, pong: pong))
+    checks.append(checkArchiveStorage(paths: resolved))
+    checks.append(checkFreeDiskSpace(paths: resolved))
     checks.append(checkConfigFile(paths: resolved, parsed: parsedConfig, missing: configMissing))
     checks.append(checkNotifications(status: notifStatus))
     checks.append(checkDaemonLog(paths: resolved))
@@ -798,6 +830,117 @@ public final class DefaultHealthChecker: HealthChecking {
     )
   }
 
+  private func checkDaemonVersion(paths: HealthCheckPaths) -> HealthCheck {
+    let id = "daemon.version"
+    let title = "Daemon up to date"
+    let order = 6
+    let remediation = "Run `make daemon-install`, then re-grant Full Disk Access to `imu-watcher` (System Settings → Privacy & Security → Full Disk Access: toggle it off and back on)."
+    let binary = paths.daemonBinary
+    guard files.exists(binary), files.isExecutable(binary) else {
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .info, title: title,
+        summary: "Skipped — daemon binary not installed or not executable",
+        detail: "See `daemon.binary` for remediation."
+      )
+    }
+    guard let expected = expectedDaemonVersion else {
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .info, title: title,
+        summary: "Skipped — this app build carries no version stamp (dev build)",
+        detail: "Release builds compare the installed daemon against the app's version."
+      )
+    }
+    switch daemonVersionProbe.installedVersion(binary: binary) {
+    case .predatesVersionFlag:
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .warn, title: title,
+        summary: "Installed daemon is older than v\(expected) (predates `--version`)",
+        detail: "The binary at \(binary.path) has no `--version` flag, so it was built before #141 and was not executed. Expected v\(expected).",
+        remediation: remediation
+      )
+    case let .unavailable(reason):
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .warn, title: title,
+        summary: "Could not read the installed daemon version",
+        detail: "`imu-watcher --version` failed: \(reason). Expected v\(expected).",
+        remediation: remediation
+      )
+    case let .version(installed):
+      if DaemonVersion.isOlder(installed, than: expected) == true {
+        return HealthCheck(
+          id: id, category: .daemon, order: order, severity: .warn, title: title,
+          summary: "Installed daemon v\(installed) is older than v\(expected)",
+          detail: "Binary: \(binary.path)",
+          remediation: remediation
+        )
+      }
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .pass, title: title,
+        summary: "Installed daemon v\(installed) (app expects v\(expected))",
+        detail: "Binary: \(binary.path)"
+      )
+    }
+  }
+
+  private func checkArchiveStorage(paths: HealthCheckPaths) -> HealthCheck {
+    let id = "archive.storage"
+    let title = "Archive storage"
+    let order = 3
+    let url = paths.archivesDir
+    guard let bytes = storage.allocatedBytes(of: url) else {
+      return HealthCheck(
+        id: id, category: .storage, order: order, severity: .info, title: title,
+        summary: "No archives yet",
+        detail: "Expected at \(url.path)."
+      )
+    }
+    let detail = "Allocated size of \(url.path). APFS clones of `chat.db` share blocks with the live database, so this can overstate the space actually freed by deleting archives."
+    let remediation = "Use Compact all, or lower archive_retention."
+    let severity: HealthSeverity
+    let summary: String
+    if bytes > Self.archiveStorageFailBytes {
+      severity = .fail
+      summary = "\(formatBytes(bytes)) on disk — over \(formatBytes(Self.archiveStorageFailBytes))"
+    } else if bytes > Self.archiveStorageWarnBytes {
+      severity = .warn
+      summary = "\(formatBytes(bytes)) on disk — over \(formatBytes(Self.archiveStorageWarnBytes))"
+    } else {
+      severity = .pass
+      summary = "\(formatBytes(bytes)) on disk"
+    }
+    return HealthCheck(
+      id: id, category: .storage, order: order, severity: severity, title: title,
+      summary: summary,
+      detail: detail,
+      remediation: severity == .pass ? nil : remediation,
+      remediationURL: url
+    )
+  }
+
+  private func checkFreeDiskSpace(paths: HealthCheckPaths) -> HealthCheck {
+    let id = "disk.free"
+    let title = "Free disk space"
+    let order = 4
+    guard let free = storage.availableBytes(onVolumeOf: paths.archivesDir) else {
+      return HealthCheck(
+        id: id, category: .storage, order: order, severity: .info, title: title,
+        summary: "Could not determine free space on the archives volume"
+      )
+    }
+    if free < Self.freeDiskWarnBytes {
+      return HealthCheck(
+        id: id, category: .storage, order: order, severity: .warn, title: title,
+        summary: "\(formatBytes(free)) free — under \(formatBytes(Self.freeDiskWarnBytes))",
+        detail: "Each recovery snapshots `chat.db` and its WAL into \(paths.archivesDir.path). A full disk makes snapshots fail and recoveries get lost.",
+        remediation: "Free up disk space. Use Compact all, or lower archive_retention."
+      )
+    }
+    return HealthCheck(
+      id: id, category: .storage, order: order, severity: .pass, title: title,
+      summary: "\(formatBytes(free)) free on the archives volume"
+    )
+  }
+
   private func checkSocketExists(paths: HealthCheckPaths, pong: Bool) -> HealthCheck {
     let url = paths.socketURL
     let exists = files.exists(url)
@@ -1014,10 +1157,14 @@ private func displayPath(_ url: URL, home: URL) -> String {
 }
 
 private func formatBytes(_ bytes: Int) -> String {
+  formatBytes(Int64(bytes))
+}
+
+private func formatBytes(_ bytes: Int64) -> String {
   let formatter = ByteCountFormatter()
   formatter.allowedUnits = [.useKB, .useMB, .useGB]
   formatter.countStyle = .file
-  return formatter.string(fromByteCount: Int64(bytes))
+  return formatter.string(fromByteCount: bytes)
 }
 
 private func formatDuration(seconds: Int) -> String {

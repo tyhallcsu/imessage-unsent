@@ -25,6 +25,9 @@ final class DefaultHealthCheckerTests: XCTestCase {
     XCTAssertEqual(byID["config.file"]?.severity, .pass)
     XCTAssertEqual(byID["notifications"]?.severity, .pass)
     XCTAssertEqual(byID["daemon.log"]?.severity, .info)
+    XCTAssertEqual(byID["daemon.version"]?.severity, .pass)
+    XCTAssertEqual(byID["archive.storage"]?.severity, .pass)
+    XCTAssertEqual(byID["disk.free"]?.severity, .pass)
 
     XCTAssertEqual(env.launchctl.lastQueriedTarget, "gui/501/com.imu.watcher",
                    "checker must thread the launchctl service target through to the probe")
@@ -362,6 +365,120 @@ final class DefaultHealthCheckerTests: XCTestCase {
     XCTAssertTrue(row.summary.contains("Daemon not reachable"))
   }
 
+  // MARK: Archive storage
+
+  func testArchiveStorage_thresholds() async {
+    let gb: Int64 = 1_000_000_000
+    let cases: [(Int64, HealthSeverity)] = [
+      (0, .pass),
+      (2 * gb, .pass),
+      (2 * gb + 1, .warn),
+      (10 * gb, .warn),
+      (10 * gb + 1, .fail)
+    ]
+    for (bytes, expected) in cases {
+      let env = TestEnvironment.allHealthy()
+      env.storage.archiveBytes = bytes
+      let checks = await env.checker.runAll()
+      let row = try! XCTUnwrap(checks.first { $0.id == "archive.storage" })
+      XCTAssertEqual(row.severity, expected, "archives at \(bytes) bytes")
+      if expected == .pass {
+        XCTAssertNil(row.remediation)
+      } else {
+        XCTAssertEqual(row.remediation, "Use Compact all, or lower archive_retention.")
+      }
+      XCTAssertEqual(env.storage.lastAllocatedQuery, env.paths.archivesDir.path)
+    }
+  }
+
+  func testArchiveStorage_isInfo_whenNoArchivesDir() async {
+    let env = TestEnvironment.allHealthy()
+    env.storage.archiveBytes = nil
+    let checks = await env.checker.runAll()
+    let row = try! XCTUnwrap(checks.first { $0.id == "archive.storage" })
+    XCTAssertEqual(row.severity, .info)
+  }
+
+  // MARK: Free disk space
+
+  func testFreeDisk_warnsUnder10GB() async {
+    let gb: Int64 = 1_000_000_000
+    let cases: [(Int64?, HealthSeverity)] = [
+      (10 * gb - 1, .warn),
+      (1, .warn),
+      (10 * gb, .pass),
+      (500 * gb, .pass),
+      (nil, .info)
+    ]
+    for (free, expected) in cases {
+      let env = TestEnvironment.allHealthy()
+      env.storage.freeBytes = free
+      let checks = await env.checker.runAll()
+      let row = try! XCTUnwrap(checks.first { $0.id == "disk.free" })
+      XCTAssertEqual(row.severity, expected, "free = \(String(describing: free))")
+      XCTAssertEqual(env.storage.lastVolumeQuery, env.paths.archivesDir.path,
+                     "free space must be measured on the archives volume")
+    }
+  }
+
+  // MARK: Daemon version
+
+  func testDaemonVersion_olderInstalled_isWarn_withReinstallAndFDARemediation() async {
+    let env = TestEnvironment.allHealthy(expectedDaemonVersion: "0.6.2")
+    env.versionProbe.result = .version("0.5.0")
+    let checks = await env.checker.runAll()
+    let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
+    XCTAssertEqual(row.severity, .warn)
+    XCTAssertTrue(row.summary.contains("0.5.0") && row.summary.contains("0.6.2"), row.summary)
+    XCTAssertTrue(row.remediation?.contains("make daemon-install") ?? false)
+    XCTAssertTrue(row.remediation?.contains("Full Disk Access") ?? false)
+    XCTAssertEqual(env.versionProbe.probedBinaries, [env.paths.daemonBinary.path])
+  }
+
+  func testDaemonVersion_sameOrNewer_isPass() async {
+    for installed in ["0.6.2", "0.6.3", "1.0.0", "v0.6.2"] {
+      let env = TestEnvironment.allHealthy(expectedDaemonVersion: "0.6.2")
+      env.versionProbe.result = .version(installed)
+      let checks = await env.checker.runAll()
+      let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
+      XCTAssertEqual(row.severity, .pass, "installed \(installed)")
+    }
+  }
+
+  func testDaemonVersion_predatesVersionFlag_isWarn() async {
+    let env = TestEnvironment.allHealthy()
+    env.versionProbe.result = .predatesVersionFlag
+    let checks = await env.checker.runAll()
+    let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
+    XCTAssertEqual(row.severity, .warn)
+    XCTAssertTrue(row.remediation?.contains("make daemon-install") ?? false)
+  }
+
+  func testDaemonVersion_probeFailure_isWarn() async {
+    let env = TestEnvironment.allHealthy()
+    env.versionProbe.result = .unavailable("timed out")
+    let checks = await env.checker.runAll()
+    let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
+    XCTAssertEqual(row.severity, .warn)
+  }
+
+  func testDaemonVersion_devBuild_isInfo_andDoesNotProbe() async {
+    let env = TestEnvironment.allHealthy(expectedDaemonVersion: nil)
+    let checks = await env.checker.runAll()
+    let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
+    XCTAssertEqual(row.severity, .info)
+    XCTAssertTrue(env.versionProbe.probedBinaries.isEmpty)
+  }
+
+  func testDaemonVersion_missingBinary_isInfo_andDoesNotProbe() async {
+    let env = TestEnvironment.allHealthy()
+    env.files.presentURLs.remove(env.paths.daemonBinary.path)
+    let checks = await env.checker.runAll()
+    let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
+    XCTAssertEqual(row.severity, .info)
+    XCTAssertTrue(env.versionProbe.probedBinaries.isEmpty)
+  }
+
   func testLaunchctlServiceTargetIncludesUid() {
     // Spot-check the default helper so a future refactor doesn't silently drop
     // the uid component of the launchctl service target.
@@ -383,6 +500,8 @@ private final class TestEnvironment {
   let daemon: StubDaemonControlClient
   let notifications: StubNotificationProbe
   let launchctl: StubLaunchctlProbe
+  let storage: StubStorageProbe
+  let versionProbe: StubDaemonVersionProbe
   private let configHolder: ConfigHolder
   let checker: DefaultHealthChecker
 
@@ -397,13 +516,18 @@ private final class TestEnvironment {
     daemon: StubDaemonControlClient,
     notifications: StubNotificationProbe,
     launchctl: StubLaunchctlProbe,
-    initialConfig: SettingsConfig?
+    initialConfig: SettingsConfig?,
+    expectedDaemonVersion: String?
   ) {
     self.paths = paths
     self.files = files
     self.daemon = daemon
     self.notifications = notifications
     self.launchctl = launchctl
+    let storage = StubStorageProbe()
+    let versionProbe = StubDaemonVersionProbe()
+    self.storage = storage
+    self.versionProbe = versionProbe
     let holder = ConfigHolder(initialConfig)
     self.configHolder = holder
     self.checker = DefaultHealthChecker(
@@ -413,11 +537,14 @@ private final class TestEnvironment {
       notifications: notifications,
       launchctl: launchctl,
       launchctlServiceTarget: "gui/501/com.imu.watcher",
-      configLoader: { _ in holder.value }
+      configLoader: { _ in holder.value },
+      storage: storage,
+      daemonVersionProbe: versionProbe,
+      expectedDaemonVersion: expectedDaemonVersion
     )
   }
 
-  static func allHealthy() -> TestEnvironment {
+  static func allHealthy(expectedDaemonVersion: String? = "0.6.2") -> TestEnvironment {
     let home = URL(fileURLWithPath: "/Users/test", isDirectory: true)
     let paths = HealthCheckPaths.defaults(home: home)
 
@@ -473,8 +600,36 @@ private final class TestEnvironment {
       daemon: daemon,
       notifications: notifications,
       launchctl: launchctl,
-      initialConfig: SettingsConfig()
+      initialConfig: SettingsConfig(),
+      expectedDaemonVersion: expectedDaemonVersion
     )
+  }
+}
+
+private final class StubStorageProbe: StorageProbing {
+  var archiveBytes: Int64? = 150_000_000
+  var freeBytes: Int64? = 200_000_000_000
+  private(set) var lastAllocatedQuery: String?
+  private(set) var lastVolumeQuery: String?
+
+  func allocatedBytes(of dir: URL) -> Int64? {
+    lastAllocatedQuery = dir.path
+    return archiveBytes
+  }
+
+  func availableBytes(onVolumeOf url: URL) -> Int64? {
+    lastVolumeQuery = url.path
+    return freeBytes
+  }
+}
+
+private final class StubDaemonVersionProbe: DaemonVersionProbing {
+  var result: DaemonVersionProbeResult = .version("0.6.2")
+  private(set) var probedBinaries: [String] = []
+
+  func installedVersion(binary: URL) -> DaemonVersionProbeResult {
+    probedBinaries.append(binary.path)
+    return result
   }
 }
 

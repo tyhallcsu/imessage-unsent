@@ -1,7 +1,7 @@
 import Foundation
 
-/// Lightweight on-disk statistics for an archive directory: byte size + file
-/// count. The History view uses this to render a per-row size badge and a
+/// Lightweight on-disk statistics for an archive directory: allocated bytes
+/// + file count. The History view uses this to render a per-row size badge and a
 /// total-storage summary in the header. Cached in memory keyed by archive id
 /// because directory enumeration is mildly expensive (one stat per file).
 public final class ArchiveStatsProvider {
@@ -90,22 +90,10 @@ public final class ArchiveStatsProvider {
     lock.unlock()
   }
 
+  /// Allocated bytes, not logical size — see `DiskUsage` for why, and for
+  /// the APFS-clone caveat (shared blocks are still double-counted).
   private func computeStats(at dir: URL) -> Stats {
-    var total: Int64 = 0
-    var count = 0
-    let enumerator = fileManager.enumerator(
-      at: dir,
-      includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
-      options: [.skipsHiddenFiles]
-    )
-    while let item = enumerator?.nextObject() as? URL {
-      let attrs = try? fileManager.attributesOfItem(atPath: item.path)
-      if (attrs?[.type] as? FileAttributeType) == .typeDirectory { continue }
-      if let bytes = (attrs?[.size] as? NSNumber)?.int64Value {
-        total += bytes
-        count += 1
-      }
-    }
-    return Stats(bytes: total, fileCount: count)
+    let totals = DiskUsage.allocatedSize(of: dir, fileManager: fileManager)
+    return Stats(bytes: totals.bytes, fileCount: totals.fileCount)
   }
 }

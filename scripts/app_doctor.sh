@@ -25,6 +25,17 @@ ARCHIVES_DIR="$APP_SUPPORT/archives"
 CONFIG_FILE="$HOME_DIR/.config/imessage-unsent/config.toml"
 CHAT_DB="$HOME_DIR/Library/Messages/chat.db"
 SERVICE_TARGET="gui/$(id -u)/com.imu.watcher"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION_SWIFT="$REPO_DIR/daemon/Sources/IMUCore/Version.swift"
+
+# Thresholds in KiB (decimal GB, matching the GUI). Overridable so tests can
+# exercise each branch with tiny fake trees.
+ARCHIVE_WARN_KB="${IMU_DOCTOR_ARCHIVE_WARN_KB:-1953125}"   # 2 GB
+ARCHIVE_FAIL_KB="${IMU_DOCTOR_ARCHIVE_FAIL_KB:-9765625}"   # 10 GB
+FREE_WARN_KB="${IMU_DOCTOR_FREE_WARN_KB:-9765625}"         # 10 GB
+# Line printed by every imu-watcher built since #141 (strict argv handling).
+# Older binaries treat --version as "start the daemon", so they are never run.
+STRICT_ARGV_MARKER='usage: imu-watcher [--version'
 
 emit() {
   local severity="$1" id="$2" title="$3" summary="$4" remediation="${5:-}"
@@ -34,6 +45,35 @@ emit() {
     printf '       Remediation: %s\n' "$remediation"
   fi
   printf '\n'
+}
+
+# Returns 0 when dotted version $1 is strictly older than $2. A leading "v"
+# and any "-suffix" are ignored, matching the release workflow's guard.
+version_older() {
+  local a="${1#v}" b="${2#v}" i x y
+  a="${a%%-*}"; b="${b%%-*}"
+  local -a pa pb
+  IFS=. read -r -a pa <<<"$a"
+  IFS=. read -r -a pb <<<"$b"
+  for i in 0 1 2 3; do
+    x="${pa[$i]:-0}"; y="${pb[$i]:-0}"
+    if (( 10#$x < 10#$y )); then return 0; fi
+    if (( 10#$x > 10#$y )); then return 1; fi
+  done
+  return 1
+}
+
+is_version() {
+  [[ "$1" =~ ^v?[0-9]+(\.[0-9]+){0,3}(-.*)?$ ]]
+}
+
+human_kb() {
+  awk -v kb="$1" 'BEGIN {
+    b = kb * 1024
+    if (b >= 1e9) printf "%.2f GB", b / 1e9
+    else if (b >= 1e6) printf "%.1f MB", b / 1e6
+    else printf "%d KB", b / 1e3
+  }'
 }
 
 # Header
@@ -52,6 +92,39 @@ else
   emit FAIL daemon.binary "Daemon binary" \
     "Missing at $DAEMON_BINARY" \
     "Run 'make daemon-install' from the repo to build and install the watcher binary."
+fi
+
+# --- Daemon version ---
+expected_version="${IMU_DOCTOR_EXPECTED_DAEMON_VERSION:-}"
+if [[ -z "$expected_version" && -r "$VERSION_SWIFT" ]]; then
+  expected_version="$(sed -n 's/^public let imuDaemonVersion = "\(.*\)"$/\1/p' "$VERSION_SWIFT")"
+fi
+version_fix="Run 'make daemon-install', then re-grant Full Disk Access to imu-watcher (System Settings → Privacy & Security → Full Disk Access: toggle it off and back on)."
+if [[ ! -x "$DAEMON_BINARY" ]]; then
+  emit INFO daemon.version "Daemon up to date" \
+    "Skipped — daemon binary not installed or not executable"
+elif ! is_version "$expected_version"; then
+  emit INFO daemon.version "Daemon up to date" \
+    "Skipped — expected version unknown (run from a repo checkout)"
+elif ! LC_ALL=C grep -aqF "$STRICT_ARGV_MARKER" "$DAEMON_BINARY"; then
+  emit WARN daemon.version "Daemon up to date" \
+    "Installed daemon is older than v$expected_version (predates --version; not executed)" \
+    "$version_fix"
+else
+  # perl's alarm survives exec, so a hung binary is killed after 3 s.
+  installed_version="$(perl -e 'alarm 3; exec @ARGV' "$DAEMON_BINARY" --version 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  if ! is_version "$installed_version"; then
+    emit WARN daemon.version "Daemon up to date" \
+      "Could not read the installed daemon version (imu-watcher --version failed)" \
+      "$version_fix"
+  elif version_older "$installed_version" "$expected_version"; then
+    emit WARN daemon.version "Daemon up to date" \
+      "Installed daemon v$installed_version is older than v$expected_version" \
+      "$version_fix"
+  else
+    emit PASS daemon.version "Daemon up to date" \
+      "Installed daemon v$installed_version (expected v$expected_version)"
+  fi
 fi
 
 # --- LaunchAgent plist ---
@@ -172,4 +245,40 @@ else
   emit WARN archive.dir "Archive directory" \
     "Missing at $ARCHIVES_DIR" \
     "Run 'make daemon-install' to create it, or wait until the first recovery."
+fi
+
+# --- Archive storage (allocated size; du counts blocks, not logical bytes) ---
+# APFS clones of chat.db share blocks with the live database, so this can
+# still overstate the space deleting archives would free.
+storage_fix="Use Compact all, or lower archive_retention."
+if [[ -d "$ARCHIVES_DIR" ]]; then
+  archives_kb="$(du -sk "$ARCHIVES_DIR" 2>/dev/null | awk '{print $1}')"
+  archives_kb="${archives_kb:-0}"
+  if (( archives_kb > ARCHIVE_FAIL_KB )); then
+    emit FAIL archive.storage "Archive storage" \
+      "$(human_kb "$archives_kb") on disk — over $(human_kb "$ARCHIVE_FAIL_KB")" "$storage_fix"
+  elif (( archives_kb > ARCHIVE_WARN_KB )); then
+    emit WARN archive.storage "Archive storage" \
+      "$(human_kb "$archives_kb") on disk — over $(human_kb "$ARCHIVE_WARN_KB")" "$storage_fix"
+  else
+    emit PASS archive.storage "Archive storage" "$(human_kb "$archives_kb") on disk"
+  fi
+else
+  emit INFO archive.storage "Archive storage" "No archives yet"
+fi
+
+# --- Free disk space on the archives volume ---
+volume_probe="$ARCHIVES_DIR"
+while [[ ! -e "$volume_probe" && "$volume_probe" != "/" ]]; do
+  volume_probe="$(dirname "$volume_probe")"
+done
+free_kb="$(df -Pk "$volume_probe" 2>/dev/null | awk 'NR == 2 {print $4}')"
+if [[ -z "$free_kb" ]]; then
+  emit INFO disk.free "Free disk space" "Could not determine free space on the archives volume"
+elif (( free_kb < FREE_WARN_KB )); then
+  emit WARN disk.free "Free disk space" \
+    "$(human_kb "$free_kb") free — under $(human_kb "$FREE_WARN_KB")" \
+    "Free up disk space. $storage_fix"
+else
+  emit PASS disk.free "Free disk space" "$(human_kb "$free_kb") free on the archives volume"
 fi
