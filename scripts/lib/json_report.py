@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from recovery_selection import (
+    all_attachment_placeholders,
     read_msi_length,
     read_wal_candidates,
     select_preferred_wal_candidate,
@@ -22,6 +23,32 @@ def optional_text(value: str) -> str | None:
 
 def optional_int(value: str) -> int | None:
     return int(value) if value else None
+
+
+def derive_failure_category(
+    explicit: str,
+    raw_wal_candidates: list[dict[str, Any]],
+    history_scanned: int,
+) -> str:
+    """Pick recovered.failure_category when no text was recovered.
+
+    A specific diagnosis from recover.sh (unknown_handle, not_in_local_wal)
+    wins. `wal_checkpointed` is only recover.sh's "the live WAL had nothing"
+    and is refined here:
+      - every candidate is U+FFFC only     -> attachment_only (no text body)
+      - wal-history snapshots were scanned -> wal_buffer_miss (buffer checked too)
+      - no history, nothing found          -> wal_checkpointed
+      - unusable candidates, no history    -> unknown
+    """
+    if explicit and explicit != "wal_checkpointed":
+        return explicit
+    if all_attachment_placeholders(raw_wal_candidates):
+        return "attachment_only"
+    if history_scanned > 0:
+        return "wal_buffer_miss"
+    if explicit or not raw_wal_candidates:
+        return "wal_checkpointed"
+    return "unknown"
 
 
 def read_iphone_backup(path: Path) -> dict[str, Any]:
@@ -48,6 +75,12 @@ def main() -> int:
     parser.add_argument("--wal-json", type=Path, required=True)
     parser.add_argument("--iphone-json", type=Path, required=True)
     parser.add_argument("--failure-category", default="")
+    parser.add_argument(
+        "--wal-history-scanned",
+        type=int,
+        default=0,
+        help="wal-history/ snapshots scanned (0 when the buffer was absent)",
+    )
     args = parser.parse_args()
 
     msi_length = read_msi_length(args.msi)
@@ -79,8 +112,10 @@ def main() -> int:
             "wal_offset": None,
         }
     if not recovered.get("text_b64"):
-        recovered["failure_category"] = args.failure_category or (
-            "unknown" if wal_candidates else "wal_checkpointed"
+        recovered["failure_category"] = derive_failure_category(
+            args.failure_category,
+            raw_wal_candidates,
+            max(args.wal_history_scanned, 0),
         )
 
     payload = {
@@ -106,6 +141,7 @@ def main() -> int:
             },
             "wal": {
                 "hit": bool(wal_candidates),
+                "history_scanned": max(args.wal_history_scanned, 0),
                 "candidates": wal_candidates,
             },
             "exporter": {
