@@ -316,7 +316,7 @@ public final class RetractionDetector {
     // The SQL filter is `date_edited > lastSeenDateEdited`, so advancing
     // past it would exclude the event from every future detect() and the
     // maxAttempts retry ceiling could never be reached (#142 / F-M4).
-    // Terminal events (markRecovered, or markFailed at the ceiling) have no
+    // Terminal events (markRecovered, markTerminal, or markFailed at the ceiling) have no
     // attempt count and are deduped by processedGUIDs instead, so the mark
     // can move past them freely.
     let nonTerminalFloor = events
@@ -334,6 +334,14 @@ public final class RetractionDetector {
   }
 
   public func markRecovered(guid: String) throws {
+    try markTerminal(guid: guid)
+  }
+
+  /// Retire `guid` without further retries: recover.sh ran cleanly and returned
+  /// a specific diagnosis (e.g. `wal_checkpointed`). Retrying such an outcome
+  /// cannot change it — the frame is gone — and each retry used to cost a fresh
+  /// 1.1 GB archive of chat.db.
+  public func markTerminal(guid: String) throws {
     var changed = false
     if !state.processedGUIDs.contains(guid) {
       state.processedGUIDs.append(guid)
@@ -349,9 +357,13 @@ public final class RetractionDetector {
     }
   }
 
-  public func markFailed(guid: String) throws {
+  /// Records a retryable failure. Returns `true` when this was the last allowed
+  /// attempt — the event is now terminal and will not be archived again.
+  @discardableResult
+  public func markFailed(guid: String) throws -> Bool {
     let nextCount = (state.attemptCounts[guid] ?? 0) + 1
-    if nextCount >= maxAttempts {
+    let isFinal = nextCount >= maxAttempts
+    if isFinal {
       if !state.processedGUIDs.contains(guid) {
         state.processedGUIDs.append(guid)
         state.processedGUIDs.sort()
@@ -362,6 +374,7 @@ public final class RetractionDetector {
     }
     pruneState()
     try stateStore.save(state)
+    return isFinal
   }
 
   public func currentState() -> DetectorState {
