@@ -95,6 +95,10 @@ public struct ArchiveHistoryEntryDTO: Codable, Equatable, Identifiable {
   public let compactionState: String?
 
   public var isCompacted: Bool { compactionState == "compacted" }
+  /// The daemon dropped chat.db after recovery finished without text. Lighter
+  /// than compaction (WAL copies and reports stay), but recover.sh can no
+  /// longer be re-run against the archive.
+  public var isSlimmed: Bool { compactionState == "slimmed" }
 
   enum CodingKeys: String, CodingKey {
     case id

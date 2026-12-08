@@ -73,6 +73,24 @@ final class ConfigFileStoreTests: XCTestCase {
     XCTAssertEqual(parsed, original)
   }
 
+  func testDaemonOnlyArchiveKeysSurviveAGUISave() {
+    let parsed = ConfigFileStore.parse("""
+    archive_retention = 25
+    keep_failed_snapshots = true
+    min_free_disk_gb = 12
+    """)
+    XCTAssertTrue(parsed.keepFailedSnapshots)
+    XCTAssertEqual(parsed.minFreeDiskGB, 12)
+    XCTAssertEqual(ConfigFileStore.parse(ConfigFileStore.serialize(parsed)), parsed)
+
+    let defaults = SettingsConfig()
+    XCTAssertEqual(defaults.archiveRetention, 25)
+    XCTAssertTrue(settingsRetentionChoices.contains(defaults.archiveRetention),
+                  "the default must be selectable in the retention picker")
+    XCTAssertFalse(defaults.keepFailedSnapshots)
+    XCTAssertEqual(defaults.minFreeDiskGB, 5)
+  }
+
   func testPreviewCharsIsClampedTo0To200() {
     XCTAssertEqual(ConfigFileStore.parse("""
     [notifications]

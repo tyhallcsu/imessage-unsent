@@ -162,10 +162,14 @@ struct RecoveryDetailView: View {
               } label: {
                 Label("Try iPhone backup", systemImage: "iphone")
               }
-              .disabled(retryModel.isRunning || isCompacted)
+              // A slimmed archive has no chat.db; recover.sh would take a fresh
+              // full copy of the live database to rebuild it.
+              .disabled(retryModel.isRunning || isCompacted || entry.isSlimmed)
               .help(isCompacted
                     ? "Retry unavailable after compaction"
-                    : "Re-run recover.sh against iPhone backups only.")
+                    : entry.isSlimmed
+                      ? "Retry unavailable: the chat.db snapshot was removed after recovery failed"
+                      : "Re-run recover.sh against iPhone backups only.")
             }
           }
         }
