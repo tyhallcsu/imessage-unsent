@@ -112,6 +112,9 @@ public struct ArchivePipeline {
     let archiveDir = existing?.dir ?? archivesDir
       .appendingPathComponent(Self.archiveDirectoryName(date: detectedAt, rowid: event.rowid), isDirectory: true)
     try ensurePrivateDirectory(archiveDir)
+    if existing != nil {
+      try preservePriorWALCopy(in: archiveDir)
+    }
 
     let lowDisk = isLowOnDisk()
     let snapshotStartedAt = Date()
@@ -185,6 +188,35 @@ public struct ArchivePipeline {
       return (url, manifest)
     }
     return nil
+  }
+
+  /// Prefix for earlier attempts' WAL copies kept under `wal-history/`.
+  public static let priorAttemptWALPrefix = "attempt-"
+
+  /// Move the previous attempt's chat.db-wal copy into `wal-history/` before a
+  /// retry re-clones the live WAL over it. That first copy was taken seconds
+  /// after the unsend, before Messages checkpointed, so it is the evidence most
+  /// likely to still hold the frame. In `wal-history/` recover.sh scans it on
+  /// every later attempt, and `slim` keeps it.
+  private func preservePriorWALCopy(in archiveDir: URL) throws {
+    let wal = archiveDir.appendingPathComponent("chat.db-wal", isDirectory: false)
+    guard
+      let attrs = try? fileManager.attributesOfItem(atPath: wal.path),
+      let size = attrs[.size] as? NSNumber,
+      size.int64Value > 0
+    else {
+      return
+    }
+    let history = archiveDir.appendingPathComponent("wal-history", isDirectory: true)
+    try ensurePrivateDirectory(history)
+    let existingNames = Set((try? fileManager.contentsOfDirectory(atPath: history.path)) ?? [])
+    var attempt = 1
+    var name = "\(Self.priorAttemptWALPrefix)\(attempt).chat.db-wal"
+    while existingNames.contains(name) {
+      attempt += 1
+      name = "\(Self.priorAttemptWALPrefix)\(attempt).chat.db-wal"
+    }
+    try fileManager.moveItem(at: wal, to: history.appendingPathComponent(name, isDirectory: false))
   }
 
   private func isLowOnDisk() -> Bool {
