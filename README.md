@@ -50,6 +50,7 @@ The CLI, Swift daemon, and SwiftUI menu bar app are separate components. The ori
 - [chat.db schema deep-dive](#chatdb-schema-deep-dive)
 - [The six recovery vectors](#the-six-recovery-vectors)
 - [Architecture diagrams](docs/architecture.md)
+- [Disk usage and failed-archive policy](docs/disk-usage.md)
 - [Recovery workflow](#recovery-workflow)
 - [Why the WAL vector works (byte-level)](#why-the-wal-vector-works-byte-level)
 - [Usage](#usage)
