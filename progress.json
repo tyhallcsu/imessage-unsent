@@ -1,0 +1,180 @@
+{
+  "updated": "2026-12-08",
+  "session": "failed-unsend archive bloat",
+  "dashboard": "docs/dashboard/index.html",
+  "items": [
+    {
+      "id": 1,
+      "task": "Slim the 6 failed archives",
+      "status": "done",
+      "evidence": "archives 6.3 GB -> 63 MB"
+    },
+    {
+      "id": 2,
+      "task": "No retry on clean diagnosis (markTerminal)",
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
+    },
+    {
+      "id": 3,
+      "task": "One archive dir per event",
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
+    },
+    {
+      "id": 4,
+      "task": "Auto-slim failed archives + keep_failed_snapshots",
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
+    },
+    {
+      "id": 5,
+      "task": "GUI Compact all can force-compact failed archives",
+      "status": "done",
+      "lane": "imu-b-gui-compact",
+      "pr": 202,
+      "merge": "2cf3f72"
+    },
+    {
+      "id": 6,
+      "task": "Group duplicate retries; show failure reason",
+      "status": "done",
+      "lane": "imu-b-gui-compact",
+      "pr": 202,
+      "merge": "2cf3f72"
+    },
+    {
+      "id": 7,
+      "task": "Reinstall daemon + Full Disk Access re-toggle",
+      "status": "needs_user",
+      "needs": "user",
+      "evidence": "reinstalled from f0c8069 at 03:57; Full Disk Access must be re-toggled again"
+    },
+    {
+      "id": 8,
+      "task": "Low-disk guard before chat.db snapshot",
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
+    },
+    {
+      "id": 9,
+      "task": "Disk stat uses allocated size (#190)",
+      "status": "done",
+      "lane": "imu-c-gui-size",
+      "pr": 199
+    },
+    {
+      "id": 10,
+      "task": "Disk sweep report",
+      "status": "done"
+    },
+    {
+      "id": 11,
+      "task": "App Doctor storage + daemon-version checks",
+      "status": "done",
+      "lane": "imu-c-gui-size",
+      "pr": 199
+    },
+    {
+      "id": 12,
+      "task": "Docs: disk usage",
+      "status": "done",
+      "lane": "imu-d-docs",
+      "pr": 198,
+      "merge": "14f47e7"
+    },
+    {
+      "id": 13,
+      "task": "recovery-vectors.md retry policy",
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
+    },
+    {
+      "id": 14,
+      "task": "archive_retention default 100 -> 25 (#189)",
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
+    },
+    {
+      "id": 15,
+      "task": "Why wal-history missed both events",
+      "status": "done",
+      "lane": "imu-e-wal-investigate",
+      "evidence": "event 1: snapshot held only GUID index pages, row never captured; event 2: two attachments (U+FFFC x2), no text"
+    },
+    {
+      "id": 16,
+      "task": "Integration test: 1 retraction -> 1 archive",
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
+    },
+    {
+      "id": 20,
+      "task": "Restore test-mutated fixtures in primary checkout",
+      "status": "done"
+    },
+    {
+      "id": 24,
+      "task": "recover.sh: record wal_history_scanned + wal_buffer_miss category",
+      "status": "done",
+      "pr": 203,
+      "lane": "imu-f-recover-diag",
+      "merge": "ae6211d"
+    },
+    {
+      "id": 25,
+      "task": "wal_extract.py: read text from attributedBody; exact-length inline text",
+      "status": "done",
+      "pr": 204,
+      "lane": "imu-g-wal-extract",
+      "merge": "f0c8069"
+    },
+    {
+      "id": 26,
+      "task": "Re-run recovery on the 2 events with current code",
+      "status": "done",
+      "evidence": "both unrecoverable; see HANDOFF"
+    },
+    {
+      "id": 27,
+      "task": "recover.sh: classify U+FFFC-only WAL hits as attachment_only (was 'unknown')",
+      "status": "done",
+      "pr": 203,
+      "lane": "imu-f-recover-diag",
+      "merge": "ae6211d"
+    },
+    {
+      "id": 28,
+      "task": "recover.sh --work with chat.db but no -wal/-shm fails (sqlite error 14); open snapshot immutable",
+      "status": "done",
+      "pr": 203,
+      "lane": "imu-f-recover-diag",
+      "merge": "ae6211d"
+    },
+    {
+      "id": 29,
+      "task": "Why a 44 s-old incoming row's table page was absent from the 1 s-post-arrival WAL snapshot",
+      "status": "pending"
+    },
+    {
+      "id": 30,
+      "task": "Build fix: walBufferMiss missing from shortReason (#202 x #203 collision)",
+      "status": "done",
+      "pr": 205,
+      "merge": "9a0a2c0"
+    },
+    {
+      "id": 31,
+      "task": "Rebuild + install menu-bar app (installed is v0.5.0 from Jul 20; lacks #199/#202)",
+      "status": "pending",
+      "needs": "user OK"
+    }
+  ]
+}

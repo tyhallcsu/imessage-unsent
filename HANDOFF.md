@@ -9,6 +9,39 @@ everything** — this file is a lead, not a fact.
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
+## Status 2026-12-08 — failed-unsend archive bloat
+
+**Trigger:** History showed 6 "text not recoverable" rows totalling 6.76 GB; the Mac had 835 MB free.
+
+**Verified on the user's machine:**
+- Only 2 real unsends (rowids 440485, 440862), each archived 3× one second apart.
+- Each archive held a full 1.11 GB `chat.db` clone. recover.sh exited 0 with `wal_checkpointed`, but the detector retried it as a failure (`defaultMaxAttempts = 3`). Each retry created a new timestamped archive dir.
+- "Compact all" couldn't help: the socket `compact` op has no `force`, and the compactor refuses archives with no text.
+- The installed `imu-watcher` was built Jul 20, older than v0.6.2.
+- Done by hand (user-approved): deleted `chat.db` + `chat.db-shm` from the 6 archives. The archives dir went from 6.3 GB to 63 MB, but only ~1 GB was freed, because the copies were APFS clones. Manifests, recovery.json, reports, WAL and wal-history were kept.
+
+**In flight (cli-subagents lanes, branches `fix/imu-*`):**
+| Lane | Scope | Account |
+|---|---|---|
+| imu-a-daemon | no retry on clean diagnosis, one dir per event, auto-slim failed archives, low-disk guard, retention 100→25 (#189) | tyler2 |
+| imu-b-gui-compact | socket `force`, Compact all for failed archives, reason text, group duplicate retries | xinfantry |
+| imu-c-gui-size | allocated-size Disk stat (#190), App Doctor storage/daemon-version/free-disk checks | xinfantry |
+| imu-d-docs | `docs/disk-usage.md` | tyler2 |
+| imu-e-wal-investigate | read-only: why wal-history missed both events | xinfantry |
+
+**Recovery re-run (2026-12-08, current main recover.sh on scratch copies):**
+- Event 440485: GUID appears in the 17:32:40 snapshot only inside GUID index pages; the message table row (with text) is in no snapshot. Not recoverable from captured data.
+- Event 440862: WAL row frame holds `U+FFFC U+FFFC` — two attachments, no text. recover.sh reported `unknown`; should be `attachment_only` (item 27).
+- Side effect to avoid: running recover.sh with an empty `--work` dir quits Messages.app to snapshot. It was reopened immediately.
+- Merged: #198 docs/disk-usage.md (`14f47e7`).
+
+**Merged 2026-12-08:** #200 daemon fix (`2b91305`), #199 disk usage + App Doctor (`f6f174b`). #201 replaced by #202 (cherry-pick onto main, no force-push), merged `2cf3f72`. Wave 2 merged: #203 recover.sh diagnosis (`ae6211d`), #204 WAL extractor attributedBody + exact-length (`f0c8069`, review found and fixed thread-reply and tapback false positives). #202 x #203 broke the GUI build on main (non-exhaustive switch); fixed by #205 (`9a0a2c0`).
+**Reinstalled daemon from `f0c8069` at 03:57** — Full Disk Access must be re-toggled again. Menu-bar app in /Applications is still v0.5.0 (Jul 20) and lacks #199/#202.
+**Open follow-up:** item 29 — why the 17:32 message's table row was absent from the snapshot taken 1 s after arrival.
+**Installed:** `make daemon-install` from `f6f174b`. imu-watcher 0.6.2, built 02:39. Full Disk Access re-toggled; 09:43 UTC restart shows no authorization errors and a fresh wal-history snapshot.
+
+**After merge:** run `make daemon-install`, re-toggle Full Disk Access for `imu-watcher`, then unsend a test message and expect exactly 1 small archive. Dashboard source: `docs/dashboard/index.html`. Machine-readable state: `progress.json`.
+
 ## Status 2026-12-03
 
 Refresh; the 2026-08-04 state below is kept as written and is partly stale. Source: README, git log and `gh` lists on `origin/main`.
