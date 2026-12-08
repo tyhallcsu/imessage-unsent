@@ -12,50 +12,58 @@
     {
       "id": 2,
       "task": "No retry on clean diagnosis (markTerminal)",
-      "status": "in_progress",
-      "lane": "imu-a-daemon"
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
     },
     {
       "id": 3,
       "task": "One archive dir per event",
-      "status": "in_progress",
-      "lane": "imu-a-daemon"
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
     },
     {
       "id": 4,
       "task": "Auto-slim failed archives + keep_failed_snapshots",
-      "status": "in_progress",
-      "lane": "imu-a-daemon"
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
     },
     {
       "id": 5,
       "task": "GUI Compact all can force-compact failed archives",
-      "status": "in_progress",
-      "lane": "imu-b-gui-compact"
+      "status": "in_review",
+      "lane": "imu-b-gui-compact",
+      "pr": 202
     },
     {
       "id": 6,
       "task": "Group duplicate retries; show failure reason",
-      "status": "in_progress",
-      "lane": "imu-b-gui-compact"
+      "status": "in_review",
+      "lane": "imu-b-gui-compact",
+      "pr": 202
     },
     {
       "id": 7,
       "task": "Reinstall daemon + Full Disk Access re-toggle",
-      "status": "pending",
-      "needs": "user"
+      "status": "needs_user",
+      "needs": "user",
+      "evidence": "0.6.2 installed 2026-12-08 02:39; daemon log: chat.db authorization denied until FDA re-toggled"
     },
     {
       "id": 8,
       "task": "Low-disk guard before chat.db snapshot",
-      "status": "in_progress",
-      "lane": "imu-a-daemon"
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
     },
     {
       "id": 9,
       "task": "Disk stat uses allocated size (#190)",
-      "status": "in_progress",
-      "lane": "imu-c-gui-size"
+      "status": "done",
+      "lane": "imu-c-gui-size",
+      "pr": 199
     },
     {
       "id": 10,
@@ -65,8 +73,9 @@
     {
       "id": 11,
       "task": "App Doctor storage + daemon-version checks",
-      "status": "in_progress",
-      "lane": "imu-c-gui-size"
+      "status": "done",
+      "lane": "imu-c-gui-size",
+      "pr": 199
     },
     {
       "id": 12,
@@ -79,14 +88,16 @@
     {
       "id": 13,
       "task": "recovery-vectors.md retry policy",
-      "status": "in_progress",
-      "lane": "imu-a-daemon"
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
     },
     {
       "id": 14,
       "task": "archive_retention default 100 -> 25 (#189)",
-      "status": "in_progress",
-      "lane": "imu-a-daemon"
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
     },
     {
       "id": 15,
@@ -98,8 +109,9 @@
     {
       "id": 16,
       "task": "Integration test: 1 retraction -> 1 archive",
-      "status": "in_progress",
-      "lane": "imu-a-daemon"
+      "status": "done",
+      "lane": "imu-a-daemon",
+      "pr": 200
     },
     {
       "id": 20,
