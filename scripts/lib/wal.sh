@@ -9,9 +9,11 @@ set -uo pipefail
 
 # imu_extract_from_wal <wal_path> <guid>
 #
-# Searches <wal_path> for byte occurrences of <guid> (36-byte ASCII), and for
-# each occurrence extracts the bytes immediately following until the typedstream
-# magic (b'\x04\x0bstreamtyped'). Returns TSV on stdout:
+# Searches <wal_path> for byte occurrences of <guid> (36-byte ASCII). For each
+# message-row hit it extracts the inline `text` column (exact length from the
+# SQLite record header when it can be located, else the bytes up to the
+# typedstream magic b'\x04\x0bstreamtyped') and the NSString inside
+# `attributedBody`. Returns TSV on stdout:
 #   <wal_offset>\t<text_length>\t<text>
 # One line per distinct candidate. Empty stdout = no candidates.
 #
@@ -31,4 +33,15 @@ imu_extract_from_wal_json() {
   local lib_dir
   lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   python3 "$lib_dir/wal_extract.py" --json "$wal_path" "$guid"
+}
+
+# imu_count_wal_history <dir>
+#
+# Number of *.db-wal snapshots in a wal-history/ buffer dir (0 when absent).
+# Feeds recovery.json `vectors.wal.history_scanned`, so a reader can tell a
+# checkpointed WAL with no buffer from one where the buffer was searched too.
+imu_count_wal_history() {
+  local dir="${1:?usage: imu_count_wal_history <dir>}"
+  [[ -d "$dir" ]] || { printf '0\n'; return; }
+  find "$dir" -maxdepth 1 -type f -name '*.db-wal' 2>/dev/null | wc -l | tr -d ' '
 }

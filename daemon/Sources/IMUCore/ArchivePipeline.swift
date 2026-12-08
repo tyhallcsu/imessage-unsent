@@ -24,7 +24,8 @@ public struct RecoveryComplete: Equatable {
   /// them cannot change the answer — the frame is already gone or never came —
   /// so a clean exit with one of these retires the event (see `markTerminal`).
   public static let terminalFailureCategories: Set<RecoveryFailureCategory> = [
-    .walCheckpointed, .notInLocalWAL, .predatesMonitoring, .attachmentOnly, .unknownHandle
+    .walCheckpointed, .walBufferMiss, .notInLocalWAL, .predatesMonitoring, .attachmentOnly,
+    .unknownHandle,
   ]
 
   /// True when recover.sh exited 0 without text but with a specific diagnosis.
@@ -396,7 +397,8 @@ public struct ArchivePipeline {
       // For a retraction preceding this fresh-state launch's monitoring start we
       // know we were not tracking it, so "wal_checkpointed" is the wrong story.
       // Outside that case we cannot tell — the daemon may have been down — so
-      // wal_checkpointed stays as the honest default rather than being widened. Reclassify ONLY that and the no-diagnosis case: every other category
+      // wal_checkpointed stays as the honest default rather than being widened. Reclassify ONLY that (and its
+      // buffer-checked refinement, wal_buffer_miss) and the no-diagnosis case: every other category
       // is a specific finding that survives on its own merits — `script_error` is a
       // real defect, `not_in_local_wal` means the retract never reached this device
       // at all (typical of a remote group-chat retraction), `unknown_handle` and
@@ -411,6 +413,7 @@ public struct ArchivePipeline {
       if event.precedesMonitoring,
          failureCategory != nil,
          rawCategory == RecoveryFailureCategory.walCheckpointed.rawValue
+           || rawCategory == RecoveryFailureCategory.walBufferMiss.rawValue
            || rawCategory == RecoveryFailureCategory.unknown.rawValue {
         failureCategory = .predatesMonitoring
         didReclassify = true

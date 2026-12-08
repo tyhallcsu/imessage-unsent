@@ -229,6 +229,7 @@ json_report() {
     --ab "$AB" \
     --wal-json "$WAL_JSON" \
     --iphone-json "$IPHONE_BACKUP_JSON" \
+    --wal-history-scanned "${WAL_HISTORY_SCANNED:-0}" \
     --failure-category "${FAILURE_CATEGORY:-}"
 }
 
@@ -280,7 +281,7 @@ run_batch_mode() {
   : > "$results_path"
 
   if [[ "$ALL_HANDLES" == "1" ]]; then
-    imu_candidate_handles "$SNAP" "$since_ns" > "$handles_path"
+    imu_candidate_handles "$SNAP_DB" "$since_ns" > "$handles_path"
   else
     awk 'NF && $1 !~ /^#/ {print $0}' "$HANDLES_FILE" > "$handles_path"
   fi
@@ -297,7 +298,7 @@ run_batch_mode() {
   now=$(date +%s)
   while IFS= read -r handle; do
     [[ -n "$handle" ]] || continue
-    candidate_lines=$(imu_batch_candidates_for_handle "$SNAP" "$since_ns" "$handle")
+    candidate_lines=$(imu_batch_candidates_for_handle "$SNAP_DB" "$since_ns" "$handle")
 
     if [[ -z "$candidate_lines" ]]; then
       log "  $handle: no retracted inbound messages in window"
@@ -375,15 +376,18 @@ if [[ "$WAL_ONLY" == "1" ]]; then
     log "  live WAL copy empty or missing"
     printf '[]\n' > "$WAL_JSON"
   fi
+  WAL_HISTORY_SCANNED=$(imu_count_wal_history "$WORK/wal-history")
   if [[ -d "$WORK/wal-history" ]]; then
+    log "  wal-history scan: $WAL_HISTORY_SCANNED snapshot(s)"
     python3 "$LIB_DIR/wal_merge_candidates.py" \
       --guid "$GUID" \
       --live "$WORK/chat.db-wal" \
       --history-dir "$WORK/wal-history" \
       > "$WAL_JSON"
   fi
-  # FAILURE_CATEGORY stays empty: json_report picks wal_checkpointed or
-  # unknown from whether any candidate turned up.
+  # FAILURE_CATEGORY stays empty: json_report derives wal_checkpointed,
+  # wal_buffer_miss, attachment_only or unknown from the candidates and
+  # WAL_HISTORY_SCANNED.
   if [[ "$JSON_MODE" == "1" ]]; then
     json_report
   fi
@@ -424,6 +428,12 @@ if [[ ! -f "$SNAP" ]]; then
   log "  ABORT: $SNAP missing — does the terminal have Full Disk Access?"
   exit 1
 fi
+# A work dir holding only chat.db (no -wal) can't be opened read-only as-is:
+# SQLite would need to create the WAL-mode sidecars. See imu_sqlite_db_arg.
+SNAP_DB=$(imu_sqlite_db_arg "$SNAP")
+if [[ "$SNAP_DB" != "$SNAP" ]]; then
+  log "  no chat.db-wal beside the snapshot; opening it immutable"
+fi
 hr
 
 if [[ "$BATCH_MODE" == "1" ]]; then
@@ -433,7 +443,7 @@ fi
 
 # ─── Step 1 ─── Locate chat by handle (NOT display_name; that's NULL for 1:1) ─
 log "[1] Resolving handle '$HANDLE' → handle.ROWID..."
-HANDLE_ROWID=$(imu_handle_rowid "$SNAP" "$HANDLE")
+HANDLE_ROWID=$(imu_handle_rowid "$SNAP_DB" "$HANDLE")
 if [[ -z "$HANDLE_ROWID" ]]; then
   log "  No handle row for '$HANDLE' — try the alternate format (E.164 vs raw, email vs phone)."
   log "  Hint: sqlite3 -readonly $SNAP \"SELECT DISTINCT id FROM handle WHERE id LIKE '%${HANDLE: -4}%';\""
@@ -447,7 +457,7 @@ fi
 log "  -> handle.ROWID = $HANDLE_ROWID"
 
 log "[1b] Locating 1:1 chat for that handle..."
-CHAT_ROWID=$(imu_chat_rowid "$SNAP" "$HANDLE" "$HANDLE_ROWID")
+CHAT_ROWID=$(imu_chat_rowid "$SNAP_DB" "$HANDLE" "$HANDLE_ROWID")
 if [[ -z "$CHAT_ROWID" ]]; then
   log "  No 1:1 chat found; falling back to most-recently-active chat with this handle."
 fi
@@ -468,12 +478,12 @@ fi
 # `date_edited != 0 AND is_empty = 1`. The `date_retracted` column is unused
 # on this build despite being in the schema.
 log "[1c] Searching for inbound retracted messages (date_edited != 0 AND is_empty = 1)..."
-imu_candidate_table "$SNAP" "$CHAT_ROWID" | tee "$WORK/candidates.tsv" | sed 's/^/    /' | tee -a "$LOG" >&2
+imu_candidate_table "$SNAP_DB" "$CHAT_ROWID" | tee "$WORK/candidates.tsv" | sed 's/^/    /' | tee -a "$LOG" >&2
 
 if [[ -z "$ROWID" ]]; then
-  CANDIDATE=$(imu_find_candidate "$SNAP" "$HANDLE")
+  CANDIDATE=$(imu_find_candidate "$SNAP_DB" "$HANDLE")
 else
-  CANDIDATE=$(imu_find_candidate "$SNAP" "$HANDLE" "$ROWID")
+  CANDIDATE=$(imu_find_candidate "$SNAP_DB" "$HANDLE" "$ROWID")
 fi
 
 if [[ -n "$CANDIDATE" ]]; then
@@ -494,10 +504,10 @@ if [[ -z "$ROWID" ]]; then
 fi
 
 if [[ -z "${GUID:-}" ]]; then
-  GUID=$(sqlite3 -readonly "$SNAP" "SELECT guid FROM message WHERE ROWID=$ROWID;")
+  GUID=$(sqlite3 -readonly "$SNAP_DB" "SELECT guid FROM message WHERE ROWID=$ROWID;")
 fi
 log "  -> candidate GUID: $GUID"
-IFS='|' read -r SENT_AT EDITED_AT SENT_NS EDITED_NS <<<"$(sqlite3 -readonly -separator '|' "$SNAP" "
+IFS='|' read -r SENT_AT EDITED_AT SENT_NS EDITED_NS <<<"$(sqlite3 -readonly -separator '|' "$SNAP_DB" "
   SELECT datetime(date/1000000000 + 978307200, 'unixepoch', 'localtime'),
          datetime(date_edited/1000000000 + 978307200, 'unixepoch', 'localtime'),
          date,
@@ -511,8 +521,8 @@ log "[2] Extracting BLOBs for ROWID $ROWID..."
 rm -f "$MSI" "$AB" "$MSI_XML"
 SAFE_MSI=$(imu_sql_escape "$MSI")
 SAFE_AB=$(imu_sql_escape "$AB")
-sqlite3 -readonly "$SNAP" "SELECT writefile('$SAFE_MSI', message_summary_info) FROM message WHERE ROWID=$ROWID;" >/dev/null
-sqlite3 -readonly "$SNAP" "SELECT writefile('$SAFE_AB',  attributedBody)        FROM message WHERE ROWID=$ROWID;" >/dev/null
+sqlite3 -readonly "$SNAP_DB" "SELECT writefile('$SAFE_MSI', message_summary_info) FROM message WHERE ROWID=$ROWID;" >/dev/null
+sqlite3 -readonly "$SNAP_DB" "SELECT writefile('$SAFE_AB',  attributedBody)        FROM message WHERE ROWID=$ROWID;" >/dev/null
 
 if [[ -s "$MSI" ]]; then
   log "  msi.bin: $(imu_stat_size "$MSI") bytes"
@@ -553,7 +563,7 @@ if [[ ! -s "$WAL" ]]; then
   FAILURE_CATEGORY="wal_checkpointed"
 else
   log "  WAL size: $(imu_stat_size "$WAL") bytes"
-  PGSIZE=$(sqlite3 -readonly "$SNAP" "PRAGMA page_size;")
+  PGSIZE=$(sqlite3 -readonly "$SNAP_DB" "PRAGMA page_size;")
   WAL_SIZE=$(imu_stat_size "$WAL")
   log "  page_size = $PGSIZE  approx_frames = $(( (WAL_SIZE - 32) / (24 + PGSIZE) ))"
 
@@ -598,11 +608,11 @@ fi
 # to rescue. Combined with the copy landing after this script ran, the #67/#68
 # fallback could never fire in the daemon path at all (#169).
 WAL_HISTORY_DIR="$WORK/wal-history"
+WAL_HISTORY_SCANNED=0
 if [[ -d "$WAL_HISTORY_DIR" ]]; then
-  hist_count=0
   while IFS= read -r -d '' HIST; do
     [[ -f "$HIST" ]] || continue
-    hist_count=$((hist_count + 1))
+    WAL_HISTORY_SCANNED=$((WAL_HISTORY_SCANNED + 1))
     HIST_RESULTS=$(imu_extract_from_wal "$HIST" "$GUID" 2>/dev/null || true)
     if [[ -n "$HIST_RESULTS" ]]; then
       while IFS=$'\t' read -r off len text; do
@@ -612,7 +622,7 @@ if [[ -d "$WAL_HISTORY_DIR" ]]; then
       done <<< "$HIST_RESULTS"
     fi
   done < <(find "$WAL_HISTORY_DIR" -maxdepth 1 -name '*.db-wal' -print0 2>/dev/null)
-  log "  wal-history scan: $hist_count snapshot(s)"
+  log "  wal-history scan: $WAL_HISTORY_SCANNED snapshot(s)"
 
   # Merge candidates from every source into wal-candidates.json so the
   # downstream JSON-report builder sees them all.

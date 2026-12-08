@@ -32,3 +32,25 @@ imu_stat_mtime() {
 imu_iso_utc() {
   date -u +"%Y-%m-%dT%H:%M:%SZ"
 }
+
+# imu_sqlite_db_arg <db_path>
+#
+# The database argument to hand `sqlite3 -readonly` for a snapshot copy.
+# With chat.db-wal beside it, the plain path (unchanged behaviour). Without
+# one, a WAL-mode database opened read-only cannot create its -wal/-shm and
+# fails with "unable to open database file (14)", so return an
+# `immutable=1` URI instead: SQLite then reads the main file as-is and needs
+# no sidecar files. Never use this for the live ~/Library/Messages/chat.db —
+# immutable ignores the WAL, which is where un-checkpointed rows live.
+imu_sqlite_db_arg() {
+  local db="${1:?usage: imu_sqlite_db_arg <db_path>}"
+  if [[ -e "$db-wal" ]]; then
+    printf '%s\n' "$db"
+    return
+  fi
+  # URI paths treat %, ? and # specially; percent-encode exactly those.
+  local encoded="${db//%/%25}"
+  encoded="${encoded//\?/%3F}"
+  encoded="${encoded//#/%23}"
+  printf 'file:%s?immutable=1\n' "$encoded"
+}

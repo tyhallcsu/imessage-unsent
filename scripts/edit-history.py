@@ -28,7 +28,6 @@ import argparse
 import json
 import os
 import plistlib
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,11 +42,15 @@ from chatdb_time import (  # noqa: E402
     parse_since as _parse_since,
     since_ns_to_apple_cutoff,
 )
+from typedstream_text import (  # noqa: E402,F401
+    NSSTRING_INIT_MARKER,
+    decode_typedstream_string,
+    fallback_extract as _fallback_extract,
+    read_length as _read_length,
+)
 
-# typedstream NSString-with-plain-text marker. The bytes that follow are:
-#   <length-byte> <utf-8 bytes> ... \x86
-# For lengths >= 0x81 the length itself is multi-byte; see _read_length.
-NSSTRING_INIT_MARKER = b"\x94\x84\x01\x2b"
+# The typedstream NSString decoder lives in scripts/lib/typedstream_text.py so
+# the WAL extractor can decode attributedBody blobs with the same code.
 
 
 @dataclass
@@ -77,63 +80,6 @@ class EditedMessage:
 
 def _real_apple_to_unix_ns(real: float) -> int:
     return int((real + APPLE_EPOCH_OFFSET) * 1_000_000_000)
-
-
-def _read_length(data: bytes, pos: int) -> tuple[int, int]:
-    """Decode a typedstream length prefix. Returns (length, new_pos)."""
-    if pos >= len(data):
-        return -1, pos
-    head = data[pos]
-    pos += 1
-    if head < 0x81:
-        return head, pos
-    if head == 0x81:
-        if pos + 2 > len(data):
-            return -1, pos
-        return int.from_bytes(data[pos:pos + 2], "little"), pos + 2
-    if head == 0x82:
-        if pos + 4 > len(data):
-            return -1, pos
-        return int.from_bytes(data[pos:pos + 4], "little"), pos + 4
-    return -1, pos
-
-
-def decode_typedstream_string(blob: bytes) -> str | None:
-    """Pull the NSString payload out of an NSAttributedString typedstream blob.
-
-    Doesn't require the optional `typedstream` Python module — uses a stable
-    byte pattern (`\\x94\\x84\\x01\\x2b <length> <utf-8> \\x86`) that holds for
-    plain-text messages on Sequoia / Darwin 24.x. Returns None if the marker
-    isn't present (e.g. attachments, certain rich-text edits).
-    """
-    if not blob:
-        return None
-    idx = blob.find(NSSTRING_INIT_MARKER)
-    if idx < 0:
-        return None
-    pos = idx + len(NSSTRING_INIT_MARKER)
-    length, pos = _read_length(blob, pos)
-    if length < 0 or pos + length > len(blob):
-        return _fallback_extract(blob, idx)
-    return blob[pos:pos + length].decode("utf-8", errors="replace")
-
-
-def _fallback_extract(blob: bytes, anchor: int) -> str | None:
-    """Last-resort: longest UTF-8 run between NSString marker and \\x86."""
-    end = blob.find(b"\x86", anchor)
-    if end < 0:
-        end = len(blob)
-    segment = blob[anchor + len(NSSTRING_INIT_MARKER):end]
-    runs = re.findall(rb"[\x20-\x7e\xc2-\xfd][\x20-\x7e\x80-\xfd]{2,}", segment)
-    runs = [r for r in runs if b"NSString" not in r and b"NSDictionary" not in r]
-    if not runs:
-        return None
-    longest = max(runs, key=len)
-    text = re.sub(rb"^[^A-Za-z\xc0-\xff]+", b"", longest)
-    try:
-        return text.decode("utf-8", errors="replace")
-    except UnicodeDecodeError:
-        return None
 
 
 def parse_ec_chain(msi_bytes: bytes) -> list[EditVersion]:
