@@ -29,6 +29,12 @@ everything** — this file is a lead, not a fact.
 | imu-d-docs | `docs/disk-usage.md` | tyler2 |
 | imu-e-wal-investigate | read-only: why wal-history missed both events | xinfantry |
 
+**Recovery re-run (2026-12-08, current main recover.sh on scratch copies):**
+- Event 440485: GUID appears in the 17:32:40 snapshot only inside GUID index pages; the message table row (with text) is in no snapshot. Not recoverable from captured data.
+- Event 440862: WAL row frame holds `U+FFFC U+FFFC` — two attachments, no text. recover.sh reported `unknown`; should be `attachment_only` (item 27).
+- Side effect to avoid: running recover.sh with an empty `--work` dir quits Messages.app to snapshot. It was reopened immediately.
+- Merged: #198 docs/disk-usage.md (`14f47e7`).
+
 **After merge:** run `make daemon-install`, re-toggle Full Disk Access for `imu-watcher`, then unsend a test message and expect exactly 1 small archive. Dashboard source: `docs/dashboard/index.html`. Machine-readable state: `progress.json`.
 
 ## Status 2026-12-03
