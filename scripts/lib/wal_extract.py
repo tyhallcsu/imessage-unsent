@@ -319,12 +319,17 @@ def _locate_record(
 
 
 def _is_message_shaped(columns: list[tuple[int, int, int]], guid_index: int) -> bool:
-    """`message.text` (TEXT or NULL) follows the GUID column.
+    """The GUID is `message.guid` and `message.text` (TEXT or NULL) follows it.
 
+    `message.guid` is the first column after the `ROWID` alias, which SQLite
+    stores as NULL in the record, so it must sit at index 1 behind a NULL.
+    That rejects GUID-valued columns later in a message row — a threaded
+    reply's `thread_originator_guid` is followed by `thread_originator_part`
+    TEXT (e.g. "0:0:18"), which would otherwise pass as the target's text.
     A GUID index entry is `[guid, rowid]` (an integer follows) and other
-    GUID-bearing tables put non-text columns next, so this rejects them.
+    GUID-bearing tables put non-text columns next, so this rejects them too.
     """
-    if guid_index + 1 >= len(columns):
+    if guid_index != 1 or columns[0][0] != 0 or guid_index + 1 >= len(columns):
         return False
     text_type = columns[guid_index + 1][0]
     return text_type == 0 or (text_type >= 13 and text_type % 2 == 1)
