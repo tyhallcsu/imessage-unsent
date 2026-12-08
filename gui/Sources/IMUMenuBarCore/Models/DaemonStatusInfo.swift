@@ -93,12 +93,25 @@ public struct ArchiveHistoryEntryDTO: Codable, Equatable, Identifiable {
   public let archivePath: String
   public let failureCategory: RecoveryFailureCategory?
   public let compactionState: String?
+  /// Message GUID. Absent from older daemons; several archives sharing one are
+  /// retries of the same unsend (see `HistoryGroup`).
+  public let guid: String?
 
   public var isCompacted: Bool { compactionState == "compacted" }
   /// The daemon dropped chat.db after recovery finished without text. Lighter
   /// than compaction (WAL copies and reports stay), but recover.sh can no
   /// longer be re-run against the archive.
   public var isSlimmed: Bool { compactionState == "slimmed" }
+
+  /// Whether a compact request could still reclaim anything. "partial" stays
+  /// retryable (a removal failed last time); "compacted" and "slimmed" have no
+  /// snapshot left, and an unrecognised future state is left alone.
+  public var isCompactable: Bool {
+    switch compactionState {
+    case nil, "", "partial": return true
+    default: return false
+    }
+  }
 
   enum CodingKeys: String, CodingKey {
     case id
@@ -112,6 +125,7 @@ public struct ArchiveHistoryEntryDTO: Codable, Equatable, Identifiable {
     case archivePath = "archive_path"
     case failureCategory = "failure_category"
     case compactionState = "compaction_state"
+    case guid
   }
 
   public init(
@@ -125,7 +139,8 @@ public struct ArchiveHistoryEntryDTO: Codable, Equatable, Identifiable {
     error: String?,
     archivePath: String,
     failureCategory: RecoveryFailureCategory? = nil,
-    compactionState: String? = nil
+    compactionState: String? = nil,
+    guid: String? = nil
   ) {
     self.id = id
     self.detectedAt = detectedAt
@@ -138,6 +153,7 @@ public struct ArchiveHistoryEntryDTO: Codable, Equatable, Identifiable {
     self.archivePath = archivePath
     self.failureCategory = failureCategory
     self.compactionState = compactionState
+    self.guid = guid
   }
 
   public init(from decoder: Decoder) throws {
@@ -154,5 +170,17 @@ public struct ArchiveHistoryEntryDTO: Codable, Equatable, Identifiable {
     self.archivePath = try c.decode(String.self, forKey: .archivePath)
     self.failureCategory = try c.decodeIfPresent(RecoveryFailureCategory.self, forKey: .failureCategory)
     self.compactionState = try c.decodeIfPresent(String.self, forKey: .compactionState)
+    self.guid = try c.decodeIfPresent(String.self, forKey: .guid)
+  }
+
+  /// Row title: the recovered text, else a short "why not" from the failure
+  /// category, else the raw error. Never the bare "(text not recoverable)".
+  public var historyTitle: String {
+    if let text, !text.isEmpty { return text }
+    if let failureCategory {
+      return "Not recoverable — \(failureCategory.shortReason)"
+    }
+    if let error, !error.isEmpty { return error }
+    return "Not recoverable — cause unknown"
   }
 }

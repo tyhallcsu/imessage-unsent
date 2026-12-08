@@ -4,14 +4,23 @@ import SwiftUI
 
 struct HistoryWindow: View {
   @ObservedObject var model: MenuBarModel
-  @State private var selectedEntry: ArchiveHistoryEntryDTO?
+  @State private var selectedGroup: HistoryGroup?
   @State private var loadedDetail: RecoveryDetail?
   @State private var loadError: String?
-  @State private var showingCompactAllConfirmation = false
   @State private var compactAllStatus: String?
-  @State private var isCompactingAll = false
 
   @StateObject private var archiveStats = ArchiveStatsProviderObservable()
+  @StateObject private var compactFlow: CompactAllCoordinator
+
+  init(model: MenuBarModel, pendingDeepLink: PendingDeepLink) {
+    self.model = model
+    self.pendingDeepLink = pendingDeepLink
+    _compactFlow = StateObject(wrappedValue: CompactAllCoordinator { [weak model] ids, force in
+      guard let model else { return CompactBatchResult() }
+      let result = await model.compactAllInBackground(ids: ids, force: force)
+      return CompactBatchResult(ok: result.ok, failed: result.failed, bytesReclaimed: result.bytesReclaimed)
+    })
+  }
 
   /// Archive id requested via `imu://history/<id>` deep link. Set by
   /// `IMUMenuBarApp` via the `pendingArchiveId` shared box; on appear we
@@ -42,31 +51,90 @@ struct HistoryWindow: View {
       // re-try when the list lands.
       handlePendingDeepLinkIfAny()
     }
-    .sheet(item: $selectedEntry, onDismiss: {
+    .sheet(item: $selectedGroup, onDismiss: {
       loadedDetail = nil
       loadError = nil
       model.clearActionError()
-    }) { entry in
+    }) { group in
       RecoveryDetailView(
         model: model,
-        entry: entry,
+        group: group,
         detail: loadedDetail,
         loadError: loadError,
-        dismiss: { selectedEntry = nil }
+        dismiss: { selectedGroup = nil }
       )
     }
-    .alert("Compact all archives?", isPresented: $showingCompactAllConfirmation) {
-      Button("Cancel", role: .cancel) {}
-      Button("Compact \(compactCandidateCount)", role: .destructive) {
-        compactAll()
+    .alert(
+      compactAlertTitle,
+      isPresented: compactPromptBinding,
+      presenting: compactFlow.prompt
+    ) { prompt in
+      Button("Cancel", role: .cancel) { compactFlow.cancel() }
+      switch prompt {
+      case let .recovered(count):
+        Button("Compact \(count)", role: .destructive) { compactFlow.confirm() }
+      case .failed:
+        Button("Delete snapshots", role: .destructive) { compactFlow.confirm() }
       }
-    } message: {
-      Text("This drops the chat.db snapshot files from \(compactCandidateCount) archives but keeps the recovered text + metadata. The action cannot be undone — recover.sh can no longer be re-run against compacted archives.")
+    } message: { prompt in
+      switch prompt {
+      case let .recovered(count):
+        Text("This drops the chat.db snapshot files from \(count) archives but keeps the recovered text + metadata. The action cannot be undone — recover.sh can no longer be re-run against compacted archives.")
+      case let .failed(count, bytes):
+        Text("\(count) archive\(count == 1 ? "" : "s") recovered nothing. Delete their database snapshots to free \(Self.formatBytes(bytes))? This can't be undone.")
+      }
+    }
+    .onChange(of: compactFlow.isRunning) { running in
+      // Each compact step changes sizes on disk; recompute as soon as it lands.
+      if !running { archiveStats.invalidateAll() }
+    }
+    .onChange(of: compactFlow.lastResult) { result in
+      guard let result else { return }
+      showCompactSummary(result)
+    }
+  }
+
+  private var compactAlertTitle: String {
+    switch compactFlow.prompt {
+    case .failed: return "Delete snapshots of failed recoveries?"
+    default: return "Compact all archives?"
+    }
+  }
+
+  /// Read-only view of `compactFlow.prompt`. The Cancel/confirm buttons drive
+  /// the coordinator; a dismissal that bypasses them (e.g. the window closing)
+  /// is treated as Cancel — deferred one turn, so a confirm that already ran
+  /// (and cleared the prompt) is never undone.
+  private var compactPromptBinding: Binding<Bool> {
+    Binding(
+      get: { compactFlow.prompt != nil },
+      set: { presented in
+        guard !presented, let shown = compactFlow.prompt else { return }
+        DispatchQueue.main.async {
+          if compactFlow.prompt == shown {
+            compactFlow.cancel()
+          }
+        }
+      }
+    )
+  }
+
+  private var compactPlan: CompactAllPlan {
+    let stats = archiveStats.provider
+    return CompactAllPlan(entries: model.recentEntries) { id in
+      stats.stats(forArchiveId: id)?.bytes ?? 0
     }
   }
 
   private var compactCandidateCount: Int {
-    model.recentEntries.filter { !$0.isCompacted }.count
+    model.recentEntries.filter(\.isCompactable).count
+  }
+
+  private static func formatBytes(_ bytes: Int64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.allowedUnits = [.useKB, .useMB, .useGB]
+    formatter.countStyle = .file
+    return formatter.string(fromByteCount: bytes)
   }
 
   private var header: some View {
@@ -75,9 +143,9 @@ struct HistoryWindow: View {
         .font(.headline)
       Spacer()
       Button {
-        showingCompactAllConfirmation = true
+        compactFlow.start(plan: compactPlan)
       } label: {
-        if isCompactingAll {
+        if compactFlow.isRunning {
           HStack(spacing: 6) {
             ProgressView().controlSize(.small)
             Text("Compacting…")
@@ -86,10 +154,10 @@ struct HistoryWindow: View {
           Label("Compact all", systemImage: "archivebox")
         }
       }
-      .disabled(compactCandidateCount == 0 || isCompactingAll)
+      .disabled(compactCandidateCount == 0 || compactFlow.isRunning || compactFlow.prompt != nil)
       .help(compactCandidateCount == 0
             ? "Nothing to compact — every archive is already compacted."
-            : "Drop snapshot files from \(compactCandidateCount) archives; keep recovered text.")
+            : "Drop snapshot files from \(compactCandidateCount) archives. Archives that recovered nothing are asked about separately.")
       Button {
         model.refreshInBackground()
         archiveStats.invalidateAll()
@@ -107,14 +175,16 @@ struct HistoryWindow: View {
   /// disk usage and recovery health.
   @ViewBuilder
   private var summaryBar: some View {
-    let entries = model.recentEntries
-    let aggregate = archiveStats.provider.aggregate(forArchiveIds: entries.map { $0.id })
-    let recovered = entries.filter { $0.recovered }.count
-    let compacted = entries.filter { $0.isCompacted }.count
-    let notRecoverable = entries.filter { !$0.recovered }.count
+    // Total / Recovered / Not recoverable count unique unsends (retries of one
+    // GUID are one event); Disk sums every archive actually on disk.
+    let groups = model.recentGroups
+    let aggregate = archiveStats.provider.aggregate(forArchiveIds: model.recentEntries.map { $0.id })
+    let recovered = groups.filter { $0.recovered }.count
+    let compacted = groups.filter { $0.isFullyCompacted }.count
+    let notRecoverable = groups.filter { !$0.recovered }.count
 
     HStack(spacing: 16) {
-      summaryItem(label: "Total", value: "\(entries.count)")
+      summaryItem(label: "Total", value: "\(groups.count)")
       summaryItem(label: "Disk", value: aggregate.humanSize)
       if recovered > 0 { summaryItem(label: "Recovered", value: "\(recovered)") }
       if compacted > 0 { summaryItem(label: "Compacted", value: "\(compacted)") }
@@ -140,15 +210,16 @@ struct HistoryWindow: View {
 
   @ViewBuilder
   private var content: some View {
-    let entries = model.filteredEntries
-    if entries.isEmpty {
+    let groups = model.filteredGroups
+    if groups.isEmpty {
       emptyState
     } else {
-      List(entries, id: \.id) { entry in
+      List(groups) { group in
+        let entry = group.primary
         // Button (not onTapGesture) so rows are keyboard-activatable and
         // VoiceOver exposes them as actionable elements.
         Button {
-          openDetail(for: entry)
+          openDetail(for: group)
         } label: {
           RecoveryRowView(
             entry: entry,
@@ -156,7 +227,9 @@ struct HistoryWindow: View {
             displayName: entry.displayName
               ?? model.contactsResolver.displayName(forHandle: entry.handle),
             avatarImageData: model.contactsResolver.avatarImageData(forHandle: entry.handle),
-            archiveStats: archiveStats.provider.stats(forArchiveId: entry.id)
+            archiveStats: archiveStats.provider.aggregate(forArchiveIds: group.archiveIds),
+            attemptCount: group.attemptCount,
+            isFullyCompacted: group.isFullyCompacted
           )
           .contentShape(Rectangle())
         }
@@ -166,28 +239,14 @@ struct HistoryWindow: View {
     }
   }
 
-  private func compactAll() {
-    // Off the main actor (#149 / G-2): the old synchronous loop ran up to
-    // ~50 socket round-trips (plus a full refresh per success) in one click.
-    let targets = model.recentEntries.filter { !$0.isCompacted }.map(\.id)
-    guard !targets.isEmpty, !isCompactingAll else { return }
-    isCompactingAll = true
+  private func showCompactSummary(_ result: CompactBatchResult) {
+    let humanReclaimed = Self.formatBytes(result.bytesReclaimed)
+    if result.failed == 0 {
+      compactAllStatus = "Compacted \(result.ok) — reclaimed \(humanReclaimed)"
+    } else {
+      compactAllStatus = "Compacted \(result.ok), failed \(result.failed) — reclaimed \(humanReclaimed)"
+    }
     Task { @MainActor in
-      let result = await model.compactAllInBackground(ids: targets)
-      for id in targets {
-        archiveStats.provider.invalidate(archiveId: id)
-      }
-      archiveStats.objectWillChange.send()
-      let formatter = ByteCountFormatter()
-      formatter.allowedUnits = [.useKB, .useMB, .useGB]
-      formatter.countStyle = .file
-      let humanReclaimed = formatter.string(fromByteCount: result.bytesReclaimed)
-      if result.failed == 0 {
-        compactAllStatus = "Compacted \(result.ok) — reclaimed \(humanReclaimed)"
-      } else {
-        compactAllStatus = "Compacted \(result.ok), failed \(result.failed) — reclaimed \(humanReclaimed)"
-      }
-      isCompactingAll = false
       try? await Task.sleep(nanoseconds: 4_000_000_000)
       compactAllStatus = nil
     }
@@ -229,15 +288,15 @@ struct HistoryWindow: View {
     return "No matches"
   }
 
-  private func openDetail(for entry: ArchiveHistoryEntryDTO) {
+  private func openDetail(for group: HistoryGroup) {
     do {
-      loadedDetail = try detailLoader.load(archiveDir: URL(fileURLWithPath: entry.archivePath, isDirectory: true))
+      loadedDetail = try detailLoader.load(archiveDir: URL(fileURLWithPath: group.primary.archivePath, isDirectory: true))
       loadError = nil
     } catch {
       loadedDetail = nil
       loadError = error.localizedDescription
     }
-    selectedEntry = entry
+    selectedGroup = group
   }
 
   /// If `pendingDeepLink.archiveId` is set, find the matching entry in
@@ -245,14 +304,15 @@ struct HistoryWindow: View {
   /// same link doesn't re-fire on the next state change.
   private func handlePendingDeepLinkIfAny() {
     guard let id = pendingDeepLink.archiveId else { return }
-    guard let entry = model.recentEntries.first(where: { $0.id == id }) else {
+    // The id may name any retry of a grouped unsend, not just the row's primary.
+    guard let group = model.recentGroups.first(where: { $0.archiveIds.contains(id) }) else {
       // Entry isn't loaded yet (deep link may have arrived before refresh()
       // populated the list). Leave the id pending so onChange(recentEntries)
       // can retry when the data lands.
       return
     }
     pendingDeepLink.archiveId = nil
-    openDetail(for: entry)
+    openDetail(for: group)
   }
 }
 

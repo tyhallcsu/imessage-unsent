@@ -7,17 +7,26 @@ struct RecoveryRowView: View {
   let displayName: String?
   let avatarImageData: Data?
   let archiveStats: ArchiveStatsProvider.Stats?
+  /// Archives behind this row (retries of one unsend share a GUID). `archiveStats`
+  /// is already summed across all of them.
+  let attemptCount: Int
+  /// Every archive behind the row is compacted or slimmed.
+  let isFullyCompacted: Bool
 
   init(
     entry: ArchiveHistoryEntryDTO,
     displayName: String?,
     avatarImageData: Data?,
-    archiveStats: ArchiveStatsProvider.Stats? = nil
+    archiveStats: ArchiveStatsProvider.Stats? = nil,
+    attemptCount: Int = 1,
+    isFullyCompacted: Bool? = nil
   ) {
     self.entry = entry
     self.displayName = displayName
     self.avatarImageData = avatarImageData
     self.archiveStats = archiveStats
+    self.attemptCount = attemptCount
+    self.isFullyCompacted = isFullyCompacted ?? !entry.isCompactable
   }
 
   var body: some View {
@@ -47,15 +56,16 @@ struct RecoveryRowView: View {
               .foregroundStyle(.secondary)
               .help("Archive size on disk: \(archiveStats.bytes) bytes across \(archiveStats.fileCount) files")
           }
-          if entry.isCompacted {
+          if attemptCount > 1 {
             Text("·")
               .foregroundStyle(.tertiary)
-            Text("Compacted")
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 4)
-              .padding(.vertical, 1)
-              .background(RoundedRectangle(cornerRadius: 3).fill(.quaternary))
+            chip("\(attemptCount) attempts")
+              .help("The daemon archived this unsend \(attemptCount) times. Size, Delete and Compact cover every attempt.")
+          }
+          if isFullyCompacted {
+            Text("·")
+              .foregroundStyle(.tertiary)
+            chip(entry.isSlimmed ? "Slimmed" : "Compacted")
               .help("Snapshot files dropped to reclaim disk space; recovered text retained.")
           }
         }
@@ -72,13 +82,16 @@ struct RecoveryRowView: View {
   }
 
   private var titleLine: String {
-    if let text = entry.text, !text.isEmpty {
-      return text
-    }
-    if let error = entry.error, !error.isEmpty {
-      return error
-    }
-    return "(text not recoverable)"
+    entry.historyTitle
+  }
+
+  private func chip(_ label: String) -> some View {
+    Text(label)
+      .font(.caption2)
+      .foregroundStyle(.secondary)
+      .padding(.horizontal, 4)
+      .padding(.vertical, 1)
+      .background(RoundedRectangle(cornerRadius: 3).fill(.quaternary))
   }
 
   @ViewBuilder
