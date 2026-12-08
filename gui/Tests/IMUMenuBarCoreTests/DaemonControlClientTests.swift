@@ -120,6 +120,31 @@ final class DaemonControlClientTests: XCTestCase {
     XCTAssertFalse(client.delete(id: ""))
   }
 
+  func testCompactOmitsForceByDefault() throws {
+    server = try startFakeServer(response: #"{"ok":true,"compacted":"2026-04-30T120000Z-101","bytes_reclaimed":10}"#)
+    let client = DaemonControlClient(socketURL: socketURL)
+
+    let result = client.compact(id: "2026-04-30T120000Z-101")
+    XCTAssertTrue(result.ok)
+    XCTAssertEqual(result.bytesReclaimed, 10)
+
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: server.lastRequest()) as? [String: Any])
+    XCTAssertEqual(json["op"] as? String, "compact")
+    XCTAssertNil(json["force"], "an unforced compact must send the same request older daemons expect")
+  }
+
+  func testCompactSendsForceTrueWhenRequested() throws {
+    server = try startFakeServer(response: #"{"ok":true,"compacted":"2026-04-30T120000Z-101","bytes_reclaimed":4096}"#)
+    let client = DaemonControlClient(socketURL: socketURL)
+
+    XCTAssertTrue(client.compact(id: "2026-04-30T120000Z-101", force: true).ok)
+
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: server.lastRequest()) as? [String: Any])
+    let force = try XCTUnwrap(json["force"] as? NSNumber)
+    XCTAssertTrue(CFGetTypeID(force) == CFBooleanGetTypeID(), "force must be a JSON boolean")
+    XCTAssertTrue(force.boolValue)
+  }
+
   // MARK: - Helpers
 
   private func startFakeServer(response: String) throws -> FakeUnixSocketServer {

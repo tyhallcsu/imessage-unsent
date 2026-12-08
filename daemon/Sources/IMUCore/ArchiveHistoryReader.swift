@@ -11,6 +11,10 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
   public let archivePath: String
   public let failureCategory: RecoveryFailureCategory?
   public let compactionState: String?
+  /// Message GUID from the manifest. Several archives can share one: a
+  /// daemon bug archived each failed event three times, and the GUI collapses
+  /// those retries into one History row keyed on this.
+  public let guid: String?
 
   enum CodingKeys: String, CodingKey {
     case id
@@ -23,6 +27,7 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
     case archivePath = "archive_path"
     case failureCategory = "failure_category"
     case compactionState = "compaction_state"
+    case guid
   }
 
   public init(
@@ -35,7 +40,8 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
     error: String?,
     archivePath: String,
     failureCategory: RecoveryFailureCategory? = nil,
-    compactionState: String? = nil
+    compactionState: String? = nil,
+    guid: String? = nil
   ) {
     self.id = id
     self.detectedAt = detectedAt
@@ -47,6 +53,7 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
     self.archivePath = archivePath
     self.failureCategory = failureCategory
     self.compactionState = compactionState
+    self.guid = guid
   }
 
   public init(from decoder: Decoder) throws {
@@ -61,6 +68,7 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
     self.archivePath = try c.decode(String.self, forKey: .archivePath)
     self.failureCategory = try c.decodeIfPresent(RecoveryFailureCategory.self, forKey: .failureCategory)
     self.compactionState = try c.decodeIfPresent(String.self, forKey: .compactionState)
+    self.guid = try c.decodeIfPresent(String.self, forKey: .guid)
   }
 }
 
@@ -171,7 +179,8 @@ public struct ArchiveHistoryReader {
         error: error,
         archivePath: archiveDir.path,
         failureCategory: failureCategory,
-        compactionState: manifest.compactionState
+        compactionState: manifest.compactionState,
+        guid: manifest.guid
       )
     )
   }

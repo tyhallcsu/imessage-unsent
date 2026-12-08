@@ -285,7 +285,19 @@ public final class ControlServer {
     case "delete":
       return makeDelete(id: object["id"] as? String)
     case "compact":
-      return makeCompact(id: object["id"] as? String)
+      // `force` must be a real JSON boolean: `1` or `"yes"` bridge to `true`
+      // through NSNumber/`as? Bool` rules, and a typo here deletes the only
+      // snapshot of an archive that recovered nothing.
+      let force: Bool
+      switch object["force"] {
+      case .none, .some(is NSNull):
+        force = false
+      case let .some(number as NSNumber) where CFGetTypeID(number) == CFBooleanGetTypeID():
+        force = number.boolValue
+      default:
+        return makeError(code: "bad_request", message: "force must be a boolean")
+      }
+      return makeCompact(id: object["id"] as? String, force: force)
     default:
       return makeError(
         code: "read_only",
@@ -336,7 +348,9 @@ public final class ControlServer {
         "text": entry.text as Any? ?? NSNull(),
         "error": entry.error as Any? ?? NSNull(),
         "archive_path": entry.archivePath,
-        "compaction_state": entry.compactionState as Any? ?? NSNull()
+        "compaction_state": entry.compactionState as Any? ?? NSNull(),
+        "failure_category": entry.failureCategory?.rawValue as Any? ?? NSNull(),
+        "guid": entry.guid as Any? ?? NSNull()
       ]
     }
     return encodeJSON(["ok": true, "recoveries": recoveries])
@@ -367,7 +381,11 @@ public final class ControlServer {
     return encodeJSON(["ok": true, "deleted": id])
   }
 
-  private func makeCompact(id: String?) -> Data {
+  /// `force` reaches `ArchiveCompactor.compact(archiveDir:force:)` unchanged:
+  /// false keeps the #172 refusal for archives without recovered text; true is
+  /// the GUI's explicitly confirmed "reclaim space from an archive that
+  /// recovered nothing".
+  private func makeCompact(id: String?, force: Bool) -> Data {
     guard let id, !id.isEmpty else {
       return makeError(code: "bad_request", message: "missing or empty id")
     }
@@ -381,8 +399,8 @@ public final class ControlServer {
     }
     let target = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
     do {
-      let result = try ArchiveCompactor.compact(archiveDir: target)
-      logger?("compact ok id=\(id) bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)")
+      let result = try ArchiveCompactor.compact(archiveDir: target, force: force)
+      logger?("compact ok id=\(id) force=\(force) bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)")
       return encodeJSON([
         "ok": true,
         "compacted": id,

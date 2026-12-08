@@ -5,6 +5,9 @@ import SwiftUI
 struct RecoveryDetailView: View {
   @ObservedObject var model: MenuBarModel
   let entry: ArchiveHistoryEntryDTO
+  /// Every archive behind the History row (retries of one unsend). Delete and
+  /// Compact act on all of them; the rest of the sheet shows `entry`.
+  let group: HistoryGroup
   let dismiss: () -> Void
 
   @StateObject private var retryModel: IPhoneBackupRetryModel
@@ -22,14 +25,15 @@ struct RecoveryDetailView: View {
 
   init(
     model: MenuBarModel,
-    entry: ArchiveHistoryEntryDTO,
+    group: HistoryGroup,
     detail: RecoveryDetail?,
     loadError: String?,
     dismiss: @escaping () -> Void,
     retryRunner: IPhoneBackupRetryRunning = IPhoneBackupRetryRunner()
   ) {
     self.model = model
-    self.entry = entry
+    self.entry = group.primary
+    self.group = group
     self.dismiss = dismiss
     _currentDetail = State(initialValue: detail)
     _currentLoadError = State(initialValue: loadError)
@@ -54,17 +58,21 @@ struct RecoveryDetailView: View {
     .alert("Delete archive?", isPresented: $showingDeleteConfirmation) {
       Button("Cancel", role: .cancel) {}
       Button("Delete", role: .destructive) {
-        if model.delete(id: entry.id) {
+        if model.delete(ids: group.archiveIds) {
           dismiss()
         }
       }
     } message: {
-      Text("This permanently removes the archive directory and its snapshot files. The original chat.db is not touched.")
+      Text(group.attemptCount > 1
+           ? "This permanently removes all \(group.attemptCount) archive directories for this unsend and their snapshot files. The original chat.db is not touched."
+           : "This permanently removes the archive directory and its snapshot files. The original chat.db is not touched.")
     }
-    .alert("Compact archive?", isPresented: $showingCompactConfirmation) {
+    .alert(entry.recovered ? "Compact archive?" : "Delete database snapshots?", isPresented: $showingCompactConfirmation) {
       Button("Cancel", role: .cancel) {}
-      Button("Compact", role: .destructive) {
-        let result = model.compact(id: entry.id)
+      Button(entry.recovered ? "Compact" : "Delete snapshots", role: .destructive) {
+        // An archive with no recovered text is only compactable with force;
+        // this alert is that archive's explicit confirmation.
+        let result = model.compact(ids: compactableIds, force: !entry.recovered)
         if result.ok {
           didCompact = true
           let mb = Double(result.bytesReclaimed) / 1_000_000
@@ -78,12 +86,18 @@ struct RecoveryDetailView: View {
         }
       }
     } message: {
-      Text("This drops the chat.db snapshot files but keeps the recovered text and metadata. The recovered message will still appear in History; the underlying chat.db copy is gone forever.")
+      Text(entry.recovered
+           ? "This drops the chat.db snapshot files but keeps the recovered text and metadata. The recovered message will still appear in History; the underlying chat.db copy is gone forever."
+           : "Nothing was recovered from this unsend. Deleting its database snapshots frees the space but rules out any later retry. This can't be undone.")
     }
   }
 
+  private var compactableIds: [String] {
+    group.entries.filter(\.isCompactable).map(\.id)
+  }
+
   private var isCompacted: Bool {
-    entry.isCompacted || didCompact
+    compactableIds.isEmpty || didCompact
   }
 
   private var header: some View {
@@ -295,7 +309,11 @@ struct RecoveryDetailView: View {
         Label("Compact", systemImage: "archivebox")
       }
       .disabled(isCompacted)
-      .help(isCompacted ? "Already compacted" : "Drop snapshot files; keep recovered text + manifest.")
+      .help(isCompacted
+            ? "Already compacted"
+            : (entry.recovered
+               ? "Drop snapshot files; keep recovered text + manifest."
+               : "Delete snapshot files to free space; nothing was recovered."))
       Button(role: .destructive) {
         showingDeleteConfirmation = true
       } label: {
