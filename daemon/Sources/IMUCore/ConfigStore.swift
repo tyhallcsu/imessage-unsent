@@ -13,14 +13,24 @@ public struct DaemonConfig: Equatable {
   /// the default: on a real 412k-message database that produced 243 archives in
   /// 111 seconds and recovered nothing. Ignored once a state file exists.
   public var monitoringGraceSeconds: Int
+  /// Keep the full chat.db clone in archives that recovered nothing. Default
+  /// `false`: once recovery has finished without text, the daemon deletes the
+  /// archive's chat.db and chat.db-shm (`compaction_state = "slimmed"`) and
+  /// keeps chat.db-wal, wal-history/ and the reports.
+  public var keepFailedSnapshots: Bool
+  /// Below this many GB (10^9 bytes) free on the archives volume, the daemon
+  /// skips the chat.db clone and runs recover.sh in WAL-only mode. `0` disables.
+  public var minFreeDiskGB: Int
   public var notifications: NotificationConfig
   public var experimental: ExperimentalConfig
 
   public init(
     logLevel: String = "info",
     dataDir: String = "~/Library/Application Support/imessage-unsent",
-    archiveRetention: Int = 100,
+    archiveRetention: Int = 25,
     monitoringGraceSeconds: Int = 300,
+    keepFailedSnapshots: Bool = false,
+    minFreeDiskGB: Int = 5,
     notifications: NotificationConfig = NotificationConfig(),
     experimental: ExperimentalConfig = ExperimentalConfig()
   ) {
@@ -28,6 +38,8 @@ public struct DaemonConfig: Equatable {
     self.dataDir = dataDir
     self.archiveRetention = archiveRetention
     self.monitoringGraceSeconds = monitoringGraceSeconds
+    self.keepFailedSnapshots = keepFailedSnapshots
+    self.minFreeDiskGB = minFreeDiskGB
     self.notifications = notifications
     self.experimental = experimental
   }
@@ -122,6 +134,8 @@ public struct ConfigStore {
     lines.append("data_dir = \(quote(config.dataDir))")
     lines.append("archive_retention = \(config.archiveRetention)")
     lines.append("monitoring_grace_seconds = \(config.monitoringGraceSeconds)")
+    lines.append("keep_failed_snapshots = \(config.keepFailedSnapshots)")
+    lines.append("min_free_disk_gb = \(config.minFreeDiskGB)")
     lines.append("")
     lines.append("[notifications]")
     lines.append("show = \(config.notifications.show)")
@@ -234,6 +248,16 @@ public struct ConfigStore {
       case "archive_retention":
         if let value = Int(parseString(parts[1])) {
           config.archiveRetention = value
+        }
+      case "keep_failed_snapshots":
+        if let value = parseBool(parts[1]) {
+          config.keepFailedSnapshots = value
+        }
+      case "min_free_disk_gb":
+        // Clamped like monitoring_grace_seconds: a negative value is a typo,
+        // and an absurd one must not overflow the byte conversion.
+        if let value = Int(parseString(parts[1])), value >= 0 {
+          config.minFreeDiskGB = min(value, 1_000_000)
         }
       default:
         continue

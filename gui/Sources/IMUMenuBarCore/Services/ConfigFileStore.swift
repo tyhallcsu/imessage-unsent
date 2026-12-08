@@ -105,6 +105,12 @@ public final class ConfigFileStore: ConfigFileStoring {
           if let intValue = Int(parseString(value)), intValue >= 0 {
             config.monitoringGraceSeconds = intValue
           }
+        case "keep_failed_snapshots":
+          if let bool = parseBool(value) { config.keepFailedSnapshots = bool }
+        case "min_free_disk_gb":
+          if let intValue = Int(parseString(value)), intValue >= 0 {
+            config.minFreeDiskGB = min(intValue, 1_000_000)
+          }
         default:
           continue
         }
@@ -147,6 +153,8 @@ public final class ConfigFileStore: ConfigFileStoring {
     lines.append("data_dir = \(quote(config.dataDir))")
     lines.append("archive_retention = \(config.archiveRetention)")
     lines.append("monitoring_grace_seconds = \(config.monitoringGraceSeconds)")
+    lines.append("keep_failed_snapshots = \(config.keepFailedSnapshots)")
+    lines.append("min_free_disk_gb = \(config.minFreeDiskGB)")
     lines.append("")
     lines.append("[notifications]")
     lines.append("show = \(config.notifications.show)")
