@@ -58,6 +58,8 @@ public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
     switch self {
     case .walCheckpointed:
       return "erased before capture"
+    case .walBufferMiss:
+      return "erased before capture (buffer checked)"
     case .unknownHandle:
       return "sender not found"
     case .notInLocalWAL:

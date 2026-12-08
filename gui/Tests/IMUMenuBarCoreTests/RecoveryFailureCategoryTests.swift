@@ -78,4 +78,13 @@ extension RecoveryFailureCategoryTests {
     let decoded = try JSONDecoder().decode([String: RecoveryFailureCategory].self, from: json)
     XCTAssertEqual(decoded["failure_category"], .attachmentOnly)
   }
+
+  /// #202 added `shortReason` and #203 added `walBufferMiss` in parallel; main
+  /// stopped compiling. Every case needs its own row wording.
+  func testEveryCaseHasNonEmptyShortReason() {
+    for category in RecoveryFailureCategory.allCases {
+      XCTAssertFalse(category.shortReason.isEmpty, "\(category) has no shortReason")
+    }
+    XCTAssertEqual(RecoveryFailureCategory.walBufferMiss.shortReason, "erased before capture (buffer checked)")
+  }
 }

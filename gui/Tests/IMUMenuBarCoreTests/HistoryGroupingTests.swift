@@ -98,6 +98,7 @@ final class HistoryGroupingTests: XCTestCase {
   func testRowTitleUsesShortReasonForEachCategory() {
     let expected: [RecoveryFailureCategory: String] = [
       .walCheckpointed: "Not recoverable — erased before capture",
+      .walBufferMiss: "Not recoverable — erased before capture (buffer checked)",
       .unknownHandle: "Not recoverable — sender not found",
       .notInLocalWAL: "Not recoverable — never reached this Mac",
       .attachmentOnly: "Not recoverable — attachment only, no text",
