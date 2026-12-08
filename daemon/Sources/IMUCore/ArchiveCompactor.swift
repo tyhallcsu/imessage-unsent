@@ -7,6 +7,7 @@ public enum ArchiveCompactionError: Error, LocalizedError {
   case noRecoveredText(String)
   case alreadyCompacted(String)
   case writeFailed(String)
+  case recoveredArchive(String)
 
   public var errorDescription: String? {
     switch self {
@@ -24,6 +25,8 @@ public enum ArchiveCompactionError: Error, LocalizedError {
       return "archive \(name) is already compacted"
     case let .writeFailed(reason):
       return "failed to write updated manifest: \(reason)"
+    case let .recoveredArchive(path):
+      return "\(path) holds recovered text; slimming is only for archives that recovered nothing"
     }
   }
 }
@@ -140,6 +143,86 @@ public enum ArchiveCompactor {
       try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL.path)
     } catch {
       throw ArchiveCompactionError.writeFailed(error.localizedDescription)
+    }
+
+    return ArchiveCompactionResult(
+      archiveDir: archiveDir,
+      bytesReclaimed: bytesReclaimed,
+      removedFiles: removed
+    )
+  }
+
+  /// Files `slim` removes: the two large, rebuildable-from-nothing parts of the
+  /// snapshot. chat.db-wal and wal-history/ stay — they are the only inputs a
+  /// later manual `recover.sh` pass can still mine — as do the small reports.
+  public static let slimmedFiles = ["chat.db", "chat.db-shm"]
+
+  /// Drop the chat.db clone from an archive whose recovery has FINISHED without
+  /// text (terminal diagnosis, or the last retry). Sets `compaction_state =
+  /// "slimmed"`. The daemon calls this unless `keep_failed_snapshots` is set.
+  ///
+  /// Refuses on any archive holding recovered text (manifest flag or decodable
+  /// recovery.json) and on an already-compacted one. A removal failure leaves
+  /// the state unset, so the next call retries.
+  @discardableResult
+  public static func slim(
+    archiveDir: URL,
+    fileManager: FileManager = .default,
+    now: Date = Date()
+  ) throws -> ArchiveCompactionResult {
+    var isDir: ObjCBool = false
+    guard
+      fileManager.fileExists(atPath: archiveDir.path, isDirectory: &isDir),
+      isDir.boolValue
+    else {
+      throw ArchiveCompactionError.archiveNotFound(archiveDir.path)
+    }
+
+    let manifestURL = archiveDir.appendingPathComponent("manifest.json", isDirectory: false)
+    guard let manifestData = try? Data(contentsOf: manifestURL),
+          var manifest = try? JSONDecoder().decode(ArchiveManifest.self, from: manifestData) else {
+      throw ArchiveCompactionError.manifestUnreadable(manifestURL.path)
+    }
+    if manifest.compactionState == "compacted" {
+      throw ArchiveCompactionError.alreadyCompacted(archiveDir.lastPathComponent)
+    }
+
+    let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
+    let recoveryHasText = (try? Data(contentsOf: recoveryURL))
+      .map { RecoveredText.isPresent(inRecoveryJSON: $0) } ?? false
+    if manifest.recovery?.recovered == true || recoveryHasText {
+      throw ArchiveCompactionError.recoveredArchive(archiveDir.path)
+    }
+
+    var bytesReclaimed: Int64 = 0
+    var removed: [String] = []
+    var failedRemovals: [String] = []
+    for name in slimmedFiles {
+      let url = archiveDir.appendingPathComponent(name, isDirectory: false)
+      guard fileManager.fileExists(atPath: url.path) else {
+        continue
+      }
+      let size = directorySize(url, fileManager: fileManager)
+      do {
+        try fileManager.removeItem(at: url)
+        bytesReclaimed += size
+        removed.append(name)
+      } catch {
+        failedRemovals.append(name)
+      }
+    }
+
+    if failedRemovals.isEmpty {
+      manifest.compactionState = "slimmed"
+      manifest.compactedAt = ISO8601DateFormatter.archiveCompactionISO.string(from: now)
+      do {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(manifest).write(to: manifestURL, options: .atomic)
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL.path)
+      } catch {
+        throw ArchiveCompactionError.writeFailed(error.localizedDescription)
+      }
     }
 
     return ArchiveCompactionResult(

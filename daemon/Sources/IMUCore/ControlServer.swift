@@ -398,7 +398,7 @@ public final class ControlServer {
       // Distinct code: this is not a malformed request, it is a refusal to
       // destroy the only copy of something. A client shouldn't retry it as-is (#172).
       case .noRecoveredText: code = "no_recovered_text"
-      case .writeFailed: code = "internal_error"
+      case .writeFailed, .recoveredArchive: code = "internal_error"
       }
       return makeError(code: code, message: error.localizedDescription)
     } catch {
