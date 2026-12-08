@@ -49,9 +49,9 @@
     {
       "id": 7,
       "task": "Reinstall daemon + Full Disk Access re-toggle",
-      "status": "done",
+      "status": "needs_user",
       "needs": "user",
-      "evidence": "2026-12-08T09:43Z restart: no authorization errors, startup detection ran, wal-history snapshot written"
+      "evidence": "reinstalled from f0c8069 at 03:57; Full Disk Access must be re-toggled again"
     },
     {
       "id": 8,
@@ -123,16 +123,18 @@
     {
       "id": 24,
       "task": "recover.sh: record wal_history_scanned + wal_buffer_miss category",
-      "status": "in_review",
+      "status": "done",
       "pr": 203,
-      "lane": "imu-f-recover-diag"
+      "lane": "imu-f-recover-diag",
+      "merge": "ae6211d"
     },
     {
       "id": 25,
       "task": "wal_extract.py: read text from attributedBody; exact-length inline text",
-      "status": "in_review",
+      "status": "done",
       "pr": 204,
-      "lane": "imu-g-wal-extract"
+      "lane": "imu-g-wal-extract",
+      "merge": "f0c8069"
     },
     {
       "id": 26,
@@ -143,21 +145,36 @@
     {
       "id": 27,
       "task": "recover.sh: classify U+FFFC-only WAL hits as attachment_only (was 'unknown')",
-      "status": "in_review",
+      "status": "done",
       "pr": 203,
-      "lane": "imu-f-recover-diag"
+      "lane": "imu-f-recover-diag",
+      "merge": "ae6211d"
     },
     {
       "id": 28,
       "task": "recover.sh --work with chat.db but no -wal/-shm fails (sqlite error 14); open snapshot immutable",
-      "status": "in_review",
+      "status": "done",
       "pr": 203,
-      "lane": "imu-f-recover-diag"
+      "lane": "imu-f-recover-diag",
+      "merge": "ae6211d"
     },
     {
       "id": 29,
       "task": "Why a 44 s-old incoming row's table page was absent from the 1 s-post-arrival WAL snapshot",
       "status": "pending"
+    },
+    {
+      "id": 30,
+      "task": "Build fix: walBufferMiss missing from shortReason (#202 x #203 collision)",
+      "status": "done",
+      "pr": 205,
+      "merge": "9a0a2c0"
+    },
+    {
+      "id": 31,
+      "task": "Rebuild + install menu-bar app (installed is v0.5.0 from Jul 20; lacks #199/#202)",
+      "status": "pending",
+      "needs": "user OK"
     }
   ]
 }
