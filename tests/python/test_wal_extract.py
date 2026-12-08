@@ -213,3 +213,236 @@ def test_eof_window_hit_warns_instead_of_silent_drop(repo_root, tmp_path, capsys
     results = mod.extract_candidates(wal, GUID, warn=True)
     assert results == []
     assert "torn final WAL frame" in capsys.readouterr().err
+
+
+# --- Real SQLite WAL frames ----------------------------------------------------
+#
+# The tests above use hand-built byte buffers. These build a genuine WAL-mode
+# database whose `message` table mirrors the real chat.db column order —
+# guid, text, replace, service_center, handle_id, subject, country,
+# attributedBody, ... — so the integer columns between `text` and
+# `attributedBody` are present exactly as on disk. All text is synthetic.
+
+REAL_MESSAGE_SCHEMA = """
+CREATE TABLE message (
+  ROWID INTEGER PRIMARY KEY AUTOINCREMENT,
+  guid TEXT UNIQUE NOT NULL,
+  text TEXT,
+  replace INTEGER DEFAULT 0,
+  service_center TEXT,
+  handle_id INTEGER DEFAULT 0,
+  subject TEXT,
+  country TEXT,
+  attributedBody BLOB,
+  version INTEGER DEFAULT 0,
+  type INTEGER DEFAULT 0,
+  service TEXT,
+  account TEXT,
+  account_guid TEXT,
+  error INTEGER DEFAULT 0,
+  date INTEGER,
+  date_read INTEGER,
+  date_delivered INTEGER,
+  is_delivered INTEGER DEFAULT 0,
+  is_finished INTEGER DEFAULT 0,
+  is_emote INTEGER DEFAULT 0,
+  is_from_me INTEGER DEFAULT 0,
+  is_empty INTEGER DEFAULT 0,
+  date_edited INTEGER DEFAULT 0,
+  date_retracted INTEGER DEFAULT 0,
+  message_summary_info BLOB
+);
+"""
+
+
+def _attributed_body(text: str) -> bytes:
+    """Minimal NSAttributedString typedstream, as in tests/fixtures/build-fixture.sh,
+    but with the multi-byte length prefix long messages use."""
+    raw = text.encode("utf-8")
+    if len(raw) < 0x80:
+        length = bytes([len(raw)])
+    else:
+        length = b"\x81" + len(raw).to_bytes(2, "little")
+    return (
+        b"\x04\x0bstreamtyped\x81\xe8\x03"
+        b"\x84\x01@"
+        b"\x84\x84\x84\x12NSAttributedString\x00"
+        b"\x84\x84\x08NSObject\x00\x85"
+        b"\x92\x84\x84\x84\x08NSString\x01"
+        b"\x94\x84\x01\x2b" + length + raw + b"\x86"
+        b"\x84\x02iI\x01" + length + b"\x86\x86"
+    )
+
+
+def _guid(n: int) -> str:
+    return f"00000000-0000-0000-0000-{n:012X}"
+
+
+# (guid, text column, handle_id, attributedBody text, expected candidates)
+LONG_TEXT = ("synthetic message 4 is long. " * 45).strip()
+EMOJI_TEXT = "synthetic message 5 — café 日本語 🎉👍🏽"
+REAL_ROWS = [
+    (_guid(1), None, 1, "synthetic message 1", ["synthetic message 1"]),
+    (_guid(2), "synthetic message 2", 1, "synthetic message 2", ["synthetic message 2"]),
+    (_guid(3), "synthetic message 3", 5, None, ["synthetic message 3"]),
+    # handle_id 65 is the ASCII byte "A": a printable over-capture risk.
+    (_guid(6), "synthetic message 6", 65, None, ["synthetic message 6"]),
+    (_guid(4), LONG_TEXT, 7, LONG_TEXT, [LONG_TEXT]),
+    (_guid(5), EMOJI_TEXT, 2, EMOJI_TEXT, [EMOJI_TEXT]),
+]
+
+
+def _build_real_wal(tmp_path: Path, rows):
+    """Write rows into a WAL-mode db; return (open connection, WAL path).
+
+    The connection must stay open: closing it checkpoints and deletes the WAL.
+    """
+    import sqlite3
+
+    db = tmp_path / "chat.db"
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA wal_autocheckpoint=0;")
+    conn.executescript(REAL_MESSAGE_SCHEMA)
+    for guid, text, handle_id, body, _ in rows:
+        conn.execute(
+            "INSERT INTO message (guid, text, handle_id, attributedBody, service, account, date)"
+            " VALUES (?, ?, ?, ?, 'iMessage', 'e:test@example.com', 797000000000000000)",
+            (guid, text, handle_id, _attributed_body(body) if body is not None else None),
+        )
+        conn.commit()
+    wal = Path(f"{db}-wal")
+    assert wal.stat().st_size > 0
+    return conn, wal
+
+
+def test_real_wal_each_row_returns_exactly_its_own_text(repo_root, tmp_path):
+    mod = _load_module(repo_root)
+    conn, wal = _build_real_wal(tmp_path, REAL_ROWS)
+    try:
+        for guid, _text, _handle, _body, expected in REAL_ROWS:
+            results = mod.extract_candidates(wal, guid)
+            assert [t for _, t in results] == expected, guid
+    finally:
+        conn.close()
+
+
+def test_real_wal_null_text_recovered_from_attributed_body(repo_root, tmp_path):
+    mod = _load_module(repo_root)
+    conn, wal = _build_real_wal(tmp_path, REAL_ROWS[:1])
+    try:
+        results = mod.extract_candidates(wal, _guid(1))
+    finally:
+        conn.close()
+    assert len(results) == 1
+    assert results[0].text == "synthetic message 1"
+    assert results[0].text_source == "attributedBody"
+
+
+def test_real_wal_inline_text_tagged_as_text(repo_root, tmp_path):
+    mod = _load_module(repo_root)
+    conn, wal = _build_real_wal(tmp_path, REAL_ROWS[2:3])
+    try:
+        results = mod.extract_candidates(wal, _guid(3))
+    finally:
+        conn.close()
+    assert [(c.text, c.text_source) for c in results] == [("synthetic message 3", "text")]
+
+
+def test_real_wal_inline_and_body_differ_both_emitted(repo_root, tmp_path):
+    """An edited row can carry different text in the two columns; keep both,
+    inline first."""
+    mod = _load_module(repo_root)
+    rows = [(_guid(7), "synthetic message 7 v2", 3, "synthetic message 7 v1", None)]
+    conn, wal = _build_real_wal(tmp_path, rows)
+    try:
+        results = mod.extract_candidates(wal, _guid(7))
+    finally:
+        conn.close()
+    assert [(c.text, c.text_source) for c in results] == [
+        ("synthetic message 7 v2", "text"),
+        ("synthetic message 7 v1", "attributedBody"),
+    ]
+
+
+def test_real_wal_overflowing_text_warns_instead_of_garbage(repo_root, tmp_path, capsys):
+    """A text value too big for the leaf page spills onto overflow pages; the
+    extractor must not splice the overflow pointer and foreign bytes into it."""
+    mod = _load_module(repo_root)
+    huge = "synthetic message 8 " * 400  # ~8 KB > one 4 KB page
+    rows = [(_guid(8), huge, 1, None, None)]
+    conn, wal = _build_real_wal(tmp_path, rows)
+    try:
+        results = mod.extract_candidates(wal, _guid(8))
+    finally:
+        conn.close()
+    assert results == []
+    assert "overflow page" in capsys.readouterr().err
+
+
+def test_real_wal_cli_json_reports_text_source(repo_root, tmp_path):
+    import json
+    import subprocess
+
+    conn, wal = _build_real_wal(tmp_path, REAL_ROWS[:1])
+    try:
+        result = subprocess.run(
+            [sys.executable, str(repo_root / "scripts" / "lib" / "wal_extract.py"), "--json", str(wal), _guid(1)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        conn.close()
+    payload = json.loads(result.stdout)
+    assert [(p["text"], p["length"], p["text_source"]) for p in payload] == [
+        ("synthetic message 1", len("synthetic message 1"), "attributedBody")
+    ]
+
+
+# --- Heuristic (no record header) path -----------------------------------------
+
+
+def test_trailing_control_byte_trimmed_not_dropped(repo_root, tmp_path):
+    """Inline text followed by an integer column byte before the marker must
+    yield the text, not vanish (strict decode) or keep a junk char."""
+    mod = _load_module(repo_root)
+    data = b"\x00\x10" + GUID.encode("ascii") + HEADER + b"synthetic message 9\x05" + mod.TYPEDSTREAM_MARKER
+    results = mod.extract_candidates(_write(tmp_path, data), GUID)
+    assert [t for _, t in results] == ["synthetic message 9"]
+
+
+def test_trailing_invalid_utf8_keeps_valid_prefix(repo_root, tmp_path):
+    mod = _load_module(repo_root)
+    data = b"\x00\x10" + GUID.encode("ascii") + HEADER + b"synthetic message 10\xff\x01" + mod.TYPEDSTREAM_MARKER
+    results = mod.extract_candidates(_write(tmp_path, data), GUID)
+    assert [t for _, t in results] == ["synthetic message 10"]
+
+
+def test_marker_then_attributed_body_decoded_on_heuristic_path(repo_root, tmp_path):
+    mod = _load_module(repo_root)
+    data = b"\x00\x10" + GUID.encode("ascii") + b"\x01" + _attributed_body("synthetic message 11") + b"\xff"
+    results = mod.extract_candidates(_write(tmp_path, data), GUID)
+    assert [(c.text, c.text_source) for c in results] == [("synthetic message 11", "attributedBody")]
+
+
+def test_guid_index_entry_skipped(repo_root, tmp_path, capsys):
+    """A GUID followed within a few bytes by another GUID is an index page, not
+    a message row — even when a marker happens to sit inside the window."""
+    mod = _load_module(repo_root)
+    other = "00000000-0000-0000-0000-0000000000BB"
+    data = (
+        b"\x00" + GUID.encode("ascii") + b"\x05"  # rowid
+        + b"\x27\x03\x55\x01" + other.encode("ascii") + b"\x06"  # next index cell
+        + b"junk" + mod.TYPEDSTREAM_MARKER + b"\xff"
+    )
+    assert mod.extract_candidates(_write(tmp_path, data), GUID) == []
+    assert capsys.readouterr().err == ""
+
+
+def test_candidates_still_unpack_as_pairs(repo_root, tmp_path):
+    mod = _load_module(repo_root)
+    results = mod.extract_candidates(_write(tmp_path, _record(mod, "synthetic pair")), GUID)
+    assert results == [(2, "synthetic pair")]
+    (offset, text), = results
+    assert (offset, text) == (2, "synthetic pair")

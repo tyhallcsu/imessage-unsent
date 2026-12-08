@@ -21,6 +21,7 @@ Modular recovery primitives sourced by `scripts/recover.sh`. This directory impl
 | `batch_report.py` | `recover.sh --handles-file` | Aggregate batch-mode results. |
 | `iphone_backup.py` | `recover.sh --include-iphone-backup` | Vector 6 lookup in unencrypted iPhone backups. |
 | `recovery_selection.py` | `recover.sh` | Pick the best candidate across vectors. |
+| `typedstream_text.py` | `wal_extract.py`, `edit-history.py` | Decode the plain-text NSString inside an `attributedBody` / `ec` typedstream blob. |
 | `chatdb_time.py` | `edit-history.py`, `read-receipts.py` | Shared Apple-epoch conversion, `--since` parsing, and the read-only SQLite connection for the standalone Vector 7 / Vector 8 CLIs. |
 
 ## Conventions
