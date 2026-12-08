@@ -47,9 +47,9 @@
     {
       "id": 7,
       "task": "Reinstall daemon + Full Disk Access re-toggle",
-      "status": "needs_user",
+      "status": "done",
       "needs": "user",
-      "evidence": "0.6.2 installed 2026-12-08 02:39; daemon log: chat.db authorization denied until FDA re-toggled"
+      "evidence": "2026-12-08T09:43Z restart: no authorization errors, startup detection ran, wal-history snapshot written"
     },
     {
       "id": 8,
