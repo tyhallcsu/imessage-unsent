@@ -274,10 +274,24 @@ public final class MenuBarModel: ObservableObject {
   /// reclaimed. `ok` only when every archive compacted.
   @discardableResult
   public func compact(ids: [String], force: Bool = false) -> CompactResult {
+    compact(requests: ids.map { ($0, force) })
+  }
+
+  /// Compacts every compactable archive behind a History row. Each archive
+  /// gets its own `force`: one that recovered nothing needs it, one that
+  /// recovered text doesn't. A recovered row's failed retries would otherwise
+  /// be refused by the daemon (`no_recovered_text`). The caller's confirmation
+  /// alert is the consent for the forced ones.
+  @discardableResult
+  public func compact(group: HistoryGroup) -> CompactResult {
+    compact(requests: group.entries.filter(\.isCompactable).map { ($0.id, !$0.recovered) })
+  }
+
+  private func compact(requests: [(id: String, force: Bool)]) -> CompactResult {
     var bytes: Int64 = 0
     var firstError: String?
     var failed = 0
-    for id in ids {
+    for (id, force) in requests {
       let result = archiveCompactor.compactArchive(id: id, force: force)
       if result.ok {
         bytes += result.bytesReclaimed

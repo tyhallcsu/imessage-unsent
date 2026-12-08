@@ -70,9 +70,9 @@ struct RecoveryDetailView: View {
     .alert(entry.recovered ? "Compact archive?" : "Delete database snapshots?", isPresented: $showingCompactConfirmation) {
       Button("Cancel", role: .cancel) {}
       Button(entry.recovered ? "Compact" : "Delete snapshots", role: .destructive) {
-        // An archive with no recovered text is only compactable with force;
-        // this alert is that archive's explicit confirmation.
-        let result = model.compact(ids: compactableIds, force: !entry.recovered)
+        // Archives with no recovered text (incl. a recovered row's failed
+        // retries) are only compactable with force; this alert confirms it.
+        let result = model.compact(group: group)
         if result.ok {
           didCompact = true
           let mb = Double(result.bytesReclaimed) / 1_000_000

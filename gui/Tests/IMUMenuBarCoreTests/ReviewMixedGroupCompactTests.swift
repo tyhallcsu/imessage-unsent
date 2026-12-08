@@ -49,9 +49,7 @@ final class ReviewMixedGroupCompactTests: XCTestCase {
     )
 
     // Exactly what RecoveryDetailView's "Compact" alert button does.
-    let entry = group.primary
-    let compactableIds = group.entries.filter(\.isCompactable).map(\.id)
-    let result = model.compact(ids: compactableIds, force: !entry.recovered)
+    let result = model.compact(group: group)
 
     XCTAssertTrue(result.ok, "confirmed Compact on a recovered row fails: \(result.errorMessage ?? "")")
     XCTAssertNil(model.lastActionError)
