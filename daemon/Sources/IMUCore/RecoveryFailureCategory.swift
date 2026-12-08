@@ -2,6 +2,10 @@ import Foundation
 
 public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
   case walCheckpointed = "wal_checkpointed"
+  /// Like `walCheckpointed`, but recover.sh also searched at least one rolling
+  /// wal-history snapshot (`vectors.wal.history_scanned > 0`) and still found
+  /// nothing usable: the text was gone before any capture the daemon took.
+  case walBufferMiss = "wal_buffer_miss"
   case unknownHandle = "unknown_handle"
   case notInLocalWAL = "not_in_local_wal"
   case attachmentOnly = "attachment_only"
@@ -26,6 +30,8 @@ public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
     switch self {
     case .walCheckpointed:
       return "WAL was already checkpointed before the daemon caught the unsend."
+    case .walBufferMiss:
+      return "Erased before capture (buffer checked) — no WAL snapshot still held the text."
     case .unknownHandle:
       return "The sender's handle wasn't in the contacts table at recovery time."
     case .notInLocalWAL:
@@ -45,6 +51,8 @@ public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
     switch self {
     case .walCheckpointed:
       return "Keep the daemon running before unsends — rolling WAL history (#67) is scanned automatically and helps most for long messages."
+    case .walBufferMiss:
+      return "The rolling WAL history was searched too. The unsend was checkpointed away faster than the buffer snapshots; nothing more is recoverable on this Mac."
     case .unknownHandle:
       return "This sometimes resolves itself as Messages syncs handles. Check the archive again in a few minutes."
     case .notInLocalWAL:

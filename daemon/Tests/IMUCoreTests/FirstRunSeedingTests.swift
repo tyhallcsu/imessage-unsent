@@ -311,7 +311,7 @@ extension FirstRunSeedingTests {
     }
 
     // The generic misses DO become predates_monitoring.
-    for generic in [RecoveryFailureCategory.walCheckpointed, .unknown] {
+    for generic in [RecoveryFailureCategory.walCheckpointed, .walBufferMiss, .unknown] {
       let complete = try runPipeline(
         root: root, liveDir: liveDir, precedesMonitoring: true,
         script: failingScript(category: generic.rawValue)

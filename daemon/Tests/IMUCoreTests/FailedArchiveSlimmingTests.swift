@@ -59,6 +59,16 @@ final class FailedArchiveSlimmingTests: XCTestCase {
         "\(category) with exit 0 must be terminal"
       )
     }
+    // Buffer-checked misses and attachment-only bodies are final like
+    // wal_checkpointed: a retry cannot bring back text that was never captured.
+    for category in [RecoveryFailureCategory.walBufferMiss, .attachmentOnly, .walCheckpointed] {
+      XCTAssertTrue(RecoveryComplete(
+        archiveDir: dir, recovered: false, exitCode: 0, failureCategory: category
+      ).isTerminalDiagnosis, "\(category) must be terminal")
+    }
+    XCTAssertFalse(RecoveryComplete(
+      archiveDir: dir, recovered: false, exitCode: 1, failureCategory: .walBufferMiss
+    ).isTerminalDiagnosis, "a non-zero exit is not a clean diagnosis")
     XCTAssertFalse(RecoveryComplete(
       archiveDir: dir, recovered: false, exitCode: 0, failureCategory: .scriptError
     ).isTerminalDiagnosis)

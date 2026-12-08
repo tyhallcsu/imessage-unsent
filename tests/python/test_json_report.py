@@ -116,7 +116,8 @@ def test_placeholder_only_wal_hit_is_not_recovered(repo_root, tmp_path):
     assert payload["vectors"]["wal"]["hit"] is True
     assert payload["vectors"]["wal"]["candidates"][0]["human_readable"] is False
     assert payload["recovered"]["text_b64"] is None
-    assert payload["recovered"]["failure_category"] == "unknown"
+    # A U+FFFC-only body is an attachment-only message, not an unexplained miss.
+    assert payload["recovered"]["failure_category"] == "attachment_only"
 
 
 def test_uses_iphone_backup_when_wal_hit_is_not_human_readable(repo_root, tmp_path):
@@ -178,3 +179,69 @@ def test_merge_keeps_distinct_texts_sharing_prefix_across_sources(repo_root, tmp
     merged = json.loads(out.stdout)
     texts = sorted(entry["text"] for entry in merged)
     assert texts == [prefix + "hist-tail", prefix + "live-tail"]
+
+
+def _run_with_history(repo_root: Path, work: Path, candidates: list, history_scanned: int,
+                      failure_category: str = "") -> dict:
+    (work / "wal-candidates.json").write_text(json.dumps(candidates))
+    args = _json_report_args(repo_root, work, failure_category=failure_category)
+    args += ["--wal-history-scanned", str(history_scanned)]
+    completed = subprocess.run(args, check=True, capture_output=True, text=True)
+    return json.loads(completed.stdout)
+
+
+def test_reports_history_scanned_count(repo_root, tmp_path):
+    payload = _run_with_history(repo_root, tmp_path, [], 3)
+    assert payload["vectors"]["wal"]["history_scanned"] == 3
+
+
+def test_history_scanned_defaults_to_zero(repo_root, tmp_path):
+    payload = _run_json_report(repo_root, tmp_path)
+    assert payload["vectors"]["wal"]["history_scanned"] == 0
+    assert payload["recovered"]["failure_category"] == "wal_checkpointed"
+
+
+def test_wal_buffer_miss_when_history_scanned_and_nothing_found(repo_root, tmp_path):
+    payload = _run_with_history(repo_root, tmp_path, [], 2, failure_category="wal_checkpointed")
+    assert payload["recovered"]["failure_category"] == "wal_buffer_miss"
+
+
+def test_specific_diagnosis_survives_history_scan(repo_root, tmp_path):
+    payload = _run_with_history(repo_root, tmp_path, [], 2, failure_category="not_in_local_wal")
+    assert payload["recovered"]["failure_category"] == "not_in_local_wal"
+
+
+def test_object_replacement_only_candidates_are_attachment_only(repo_root, tmp_path):
+    payload = _run_with_history(
+        repo_root, tmp_path,
+        [{"offset": 10, "text": "￼￼"}, {"offset": 20, "text": " ￼\n"}],
+        1,
+    )
+    assert payload["recovered"]["text_b64"] is None
+    assert payload["recovered"]["failure_category"] == "attachment_only"
+    assert payload["vectors"]["wal"]["hit"] is True
+    assert all(not c["human_readable"] for c in payload["vectors"]["wal"]["candidates"])
+    assert all(not c["selected_for_recovery"] for c in payload["vectors"]["wal"]["candidates"])
+
+
+def test_mixed_placeholder_and_junk_is_not_attachment_only(repo_root, tmp_path):
+    payload = _run_with_history(
+        repo_root, tmp_path, [{"offset": 10, "text": "￼"}, {"offset": 20, "text": "�"}], 0
+    )
+    assert payload["recovered"]["failure_category"] == "unknown"
+
+
+def test_unusable_candidate_without_history_stays_unknown(repo_root, tmp_path):
+    payload = _run_with_history(repo_root, tmp_path, [{"offset": 10, "text": "�"}], 0)
+    assert payload["recovered"]["failure_category"] == "unknown"
+
+
+def test_is_attachment_placeholder_only():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "lib"))
+    from recovery_selection import is_attachment_placeholder_only
+
+    assert is_attachment_placeholder_only("￼￼")
+    assert is_attachment_placeholder_only("\x01￼ \n")
+    assert not is_attachment_placeholder_only("")
+    assert not is_attachment_placeholder_only("  ")
+    assert not is_attachment_placeholder_only("￼hi")
