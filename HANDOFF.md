@@ -9,6 +9,28 @@ everything** — this file is a lead, not a fact.
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
+## Status 2026-12-08 — failed-unsend archive bloat
+
+**Trigger:** History showed 6 "text not recoverable" rows totalling 6.76 GB; the Mac had 835 MB free.
+
+**Verified on the user's machine:**
+- Only 2 real unsends (rowids 440485, 440862), each archived 3× one second apart.
+- Each archive held a full 1.11 GB `chat.db` clone. recover.sh exited 0 with `wal_checkpointed`, but the detector retried it as a failure (`defaultMaxAttempts = 3`). Each retry created a new timestamped archive dir.
+- "Compact all" couldn't help: the socket `compact` op has no `force`, and the compactor refuses archives with no text.
+- The installed `imu-watcher` was built Jul 20, older than v0.6.2.
+- Done by hand (user-approved): deleted `chat.db` + `chat.db-shm` from the 6 archives. The archives dir went from 6.3 GB to 63 MB, but only ~1 GB was freed, because the copies were APFS clones. Manifests, recovery.json, reports, WAL and wal-history were kept.
+
+**In flight (cli-subagents lanes, branches `fix/imu-*`):**
+| Lane | Scope | Account |
+|---|---|---|
+| imu-a-daemon | no retry on clean diagnosis, one dir per event, auto-slim failed archives, low-disk guard, retention 100→25 (#189) | tyler2 |
+| imu-b-gui-compact | socket `force`, Compact all for failed archives, reason text, group duplicate retries | xinfantry |
+| imu-c-gui-size | allocated-size Disk stat (#190), App Doctor storage/daemon-version/free-disk checks | xinfantry |
+| imu-d-docs | `docs/disk-usage.md` | tyler2 |
+| imu-e-wal-investigate | read-only: why wal-history missed both events | xinfantry |
+
+**After merge:** run `make daemon-install`, re-toggle Full Disk Access for `imu-watcher`, then unsend a test message and expect exactly 1 small archive. Dashboard source: `docs/dashboard/index.html`. Machine-readable state: `progress.json`.
+
 ## Status 2026-12-03
 
 Refresh; the 2026-08-04 state below is kept as written and is partly stale. Source: README, git log and `gh` lists on `origin/main`.
