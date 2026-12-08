@@ -29,6 +29,8 @@ final class WatcherDaemon {
   /// From config (`monitoring_grace_seconds`); how far back a fresh install looks (#160).
   private var daemonLog: DaemonLog?
   private var monitoringGraceWindow: TimeInterval = RetractionDetector.defaultMonitoringGraceWindow
+  /// From config (`keep_failed_snapshots`); off = slim unrecovered archives.
+  private var keepFailedSnapshots = false
   private var lastWalSize: Int64 = 0
   private var stopped = false
   // Detection + archiving run here, NOT on the FSWatcher queue (#143): a
@@ -51,6 +53,7 @@ final class WatcherDaemon {
     let configURL = defaultConfigURL()
     let config = try ConfigStore(url: configURL).load()
     monitoringGraceWindow = TimeInterval(config.monitoringGraceSeconds)
+    keepFailedSnapshots = config.keepFailedSnapshots
     daemonLog = DaemonLog(
       fileURL: defaultDaemonLogURL(),
       saltURL: expandTilde(config.dataDir)
@@ -80,7 +83,8 @@ final class WatcherDaemon {
     archivePipeline = ArchivePipeline(
       archivesDir: archivesDir,
       retentionLimit: config.archiveRetention,
-      walSnapshotter: snapshotter
+      walSnapshotter: snapshotter,
+      minFreeDiskBytes: Int64(config.minFreeDiskGB) * 1_000_000_000
     )
 
     statusBoard.recordStart()
@@ -277,29 +281,23 @@ final class WatcherDaemon {
           "retraction detected rowid=\(event.rowid) guid=\(event.guid) " +
             "handle=\(event.handle) edited_at=\(event.editedAt)"
         )
+        // Recovered / terminal-diagnosis / retry policy, archive reuse and
+        // slimming live in RetractionEventProcessor so they are testable.
+        let processor = RetractionEventProcessor(
+          detector: detector,
+          archivePipeline: archivePipeline,
+          keepFailedSnapshots: keepFailedSnapshots,
+          log: { [weak self] in self?.log($0) }
+        )
         do {
-          // ArchivePipeline copies the rolling WAL buffer into the archive
-          // itself, before it runs recover.sh (#67 / #169).
-          let complete = try archivePipeline.archive(event: event)
-          log("recovery complete archive_dir=\(complete.archiveDir.path) recovered=\(complete.recovered)")
-          do {
-            if complete.recovered {
-              try detector.markRecovered(guid: event.guid)
-            } else {
-              try detector.markFailed(guid: event.guid)
-            }
-          } catch {
-            log("dedup state save failed guid=\(event.guid) error=\(error.localizedDescription)")
+          _ = try processor.process(event) { complete in
+            notifier?.notify(complete)
+            statusBoard.recordRecovery()
           }
-          notifier?.notify(complete)
-          statusBoard.recordRecovery()
-          handledEvents.append(event)
         } catch {
-          log("archive error rowid=\(event.rowid) error=\(error.localizedDescription)")
-          try? detector.markFailed(guid: event.guid)
           statusBoard.recordError(error.localizedDescription)
-          handledEvents.append(event)
         }
+        handledEvents.append(event)
       }
       try detector.markProcessed(handledEvents)
     } catch {

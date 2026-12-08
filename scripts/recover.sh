@@ -16,6 +16,8 @@
 #   ./recover.sh --all-handles --since 24h --json
 #   ./recover.sh --handles-file handles.txt --since 7d --json
 #   ./recover.sh --handles-file handles.txt --dry-run
+#   ./recover.sh --handle '+1...' --work DIR --wal-only --guid GUID --json
+#       # no chat.db: scan DIR/chat.db-wal + DIR/wal-history only (daemon low-disk mode)
 #
 # Prerequisites:
 #   - Full Disk Access granted to your terminal (System Settings → Privacy & Security → Full Disk Access)
@@ -75,6 +77,8 @@ INCLUDE_IPHONE_BACKUP=0
 IPHONE_BACKUP_PATH=""
 IPHONE_BACKUP_CONFIG="$HOME/.config/imessage-unsent/iphone-backup-paths.txt"
 FAILURE_CATEGORY=""
+WAL_ONLY=0
+GUID_ARG=""
 
 usage() {
   sed -n '2,30p' "$0"
@@ -91,6 +95,8 @@ while [[ $# -gt 0 ]]; do
     --json)   JSON_MODE=1; shift ;;
     --since)  SINCE="$2";  shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --wal-only) WAL_ONLY=1; shift ;;
+    --guid)   GUID_ARG="$2"; shift 2 ;;
     --include-iphone-backup)
       INCLUDE_IPHONE_BACKUP=1
       if [[ $# -gt 1 && "${2:-}" != --* ]]; then
@@ -126,6 +132,11 @@ fi
 
 if [[ "$BATCH_MODE" == "0" && -n "$ROWID" && ! "$ROWID" =~ ^[0-9]+$ ]]; then
   echo "ERROR: --rowid must be numeric" >&2
+  exit 1
+fi
+
+if [[ "$WAL_ONLY" == "1" && ( "$BATCH_MODE" == "1" || -z "$GUID_ARG" || -z "$WORK" ) ]]; then
+  echo "ERROR: --wal-only needs --handle, --guid and --work" >&2
   exit 1
 fi
 
@@ -349,6 +360,35 @@ fi
 log "live dir:  $LIVE"
 log "work dir:  $WORK"
 hr
+
+# ─── WAL-only mode ─── no chat.db snapshot (daemon low-disk guard) ────────
+# The daemon skips the chat.db clone when the disk is nearly full. Without this
+# branch Step 0 would then quit Messages.app and take a full, non-clone copy of
+# the live database — the very cost being avoided. The daemon already knows the
+# GUID, which is all the WAL byte scan needs.
+if [[ "$WAL_ONLY" == "1" ]]; then
+  GUID="$GUID_ARG"
+  log "[wal-only] no chat.db snapshot; scanning WAL bytes for GUID $GUID"
+  if [[ -s "$WORK/chat.db-wal" ]]; then
+    imu_extract_from_wal_json "$WORK/chat.db-wal" "$GUID" > "$WAL_JSON"
+  else
+    log "  live WAL copy empty or missing"
+    printf '[]\n' > "$WAL_JSON"
+  fi
+  if [[ -d "$WORK/wal-history" ]]; then
+    python3 "$LIB_DIR/wal_merge_candidates.py" \
+      --guid "$GUID" \
+      --live "$WORK/chat.db-wal" \
+      --history-dir "$WORK/wal-history" \
+      > "$WAL_JSON"
+  fi
+  # FAILURE_CATEGORY stays empty: json_report picks wal_checkpointed or
+  # unknown from whether any candidate turned up.
+  if [[ "$JSON_MODE" == "1" ]]; then
+    json_report
+  fi
+  exit 0
+fi
 
 # ─── Step 0 ─── Freeze state ───────────────────────────────────────────────
 if [[ -f "$SNAP" ]]; then
