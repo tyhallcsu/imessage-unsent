@@ -3,10 +3,38 @@ import Foundation
 public struct RecoveryComplete: Equatable {
   public let archiveDir: URL
   public let recovered: Bool
+  /// recover.sh's exit status; `nil` when it timed out or could not be launched.
+  public let exitCode: Int?
+  /// The final (post-reclassification) diagnosis; `nil` when recovered.
+  public let failureCategory: RecoveryFailureCategory?
 
-  public init(archiveDir: URL, recovered: Bool) {
+  public init(
+    archiveDir: URL,
+    recovered: Bool,
+    exitCode: Int? = nil,
+    failureCategory: RecoveryFailureCategory? = nil
+  ) {
     self.archiveDir = archiveDir
     self.recovered = recovered
+    self.exitCode = exitCode
+    self.failureCategory = failureCategory
+  }
+
+  /// Diagnoses that describe the WAL itself, not a fault in the run. Retrying
+  /// them cannot change the answer — the frame is already gone or never came —
+  /// so a clean exit with one of these retires the event (see `markTerminal`).
+  public static let terminalFailureCategories: Set<RecoveryFailureCategory> = [
+    .walCheckpointed, .notInLocalWAL, .predatesMonitoring, .attachmentOnly, .unknownHandle
+  ]
+
+  /// True when recover.sh exited 0 without text but with a specific diagnosis.
+  /// `script_error`, `unknown`, a timeout, a launch failure or a non-zero exit
+  /// stay retryable.
+  public var isTerminalDiagnosis: Bool {
+    guard !recovered, exitCode == 0, let failureCategory else {
+      return false
+    }
+    return Self.terminalFailureCategories.contains(failureCategory)
   }
 }
 
@@ -31,7 +59,17 @@ public struct ArchivePipeline {
   /// makes it un-gettable-wrong.
   public let walSnapshotter: WALSnapshotter?
 
+  /// Below this much free space on the archives volume the chat.db clone is
+  /// skipped (`snapshot_skipped_reason = "low_disk"`) and recover.sh runs in
+  /// `--wal-only` mode against the WAL + wal-history copies. `0` disables.
+  public let minFreeDiskBytes: Int64
+  /// Free bytes on the volume holding the given URL; `nil` when unknown (an
+  /// unknown answer never skips the snapshot). Injectable for tests.
+  public let freeSpaceProbe: (URL) -> Int64?
+
   private let fileManager: FileManager
+
+  public static let defaultMinFreeDiskBytes: Int64 = 5 * 1_000_000_000
 
   public init(
     liveMessagesDir: URL = defaultMessagesDirURL(),
@@ -42,6 +80,8 @@ public struct ArchivePipeline {
     terminationGrace: TimeInterval = 5,
     outputByteCap: Int = 4 * 1024 * 1024,
     walSnapshotter: WALSnapshotter? = nil,
+    minFreeDiskBytes: Int64 = ArchivePipeline.defaultMinFreeDiskBytes,
+    freeSpaceProbe: @escaping (URL) -> Int64? = ArchivePipeline.volumeAvailableCapacity,
     fileManager: FileManager = .default
   ) {
     self.liveMessagesDir = liveMessagesDir
@@ -52,21 +92,35 @@ public struct ArchivePipeline {
     self.terminationGrace = terminationGrace
     self.outputByteCap = outputByteCap
     self.walSnapshotter = walSnapshotter
+    self.minFreeDiskBytes = minFreeDiskBytes
+    self.freeSpaceProbe = freeSpaceProbe
     self.fileManager = fileManager
+  }
+
+  public static func volumeAvailableCapacity(for url: URL) -> Int64? {
+    let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    return values?.volumeAvailableCapacityForImportantUsage
   }
 
   public func archive(event: RetractionDetected, detectedAt: Date = Date()) throws -> RecoveryComplete {
     try ensurePrivateDirectory(archivesDir)
 
-    let archiveDir = archivesDir
+    // A retry for the same guid reuses the first attempt's directory. Each
+    // attempt used to mint a new timestamped dir with its own full chat.db
+    // clone: two unsends with a checkpointed WAL left six 1.1 GB archives.
+    let existing = existingArchive(forGUID: event.guid)
+    let archiveDir = existing?.dir ?? archivesDir
       .appendingPathComponent(Self.archiveDirectoryName(date: detectedAt, rowid: event.rowid), isDirectory: true)
     try ensurePrivateDirectory(archiveDir)
 
+    let lowDisk = isLowOnDisk()
     let snapshotStartedAt = Date()
-    let snapFiles = try snapshotChatDBFamily(to: archiveDir)
+    let snapFiles = try snapshotChatDBFamily(to: archiveDir, skipChatDB: lowDisk)
     let snapshotFinishedAt = Date()
     var manifest = ArchiveManifest(
-      detectedAt: isoString(detectedAt),
+      // The first attempt's detection time, so the manifest keeps agreeing
+      // with the directory name the GUI and ArchiveHistoryReader parse.
+      detectedAt: existing?.manifest.detectedAt ?? isoString(detectedAt),
       rowid: event.rowid,
       guid: event.guid,
       handle: event.handle,
@@ -75,7 +129,8 @@ public struct ArchivePipeline {
       snapshotFinishedAt: isoString(snapshotFinishedAt),
       snapFiles: snapFiles,
       readReceipt: event.readContext,
-      recovery: nil
+      recovery: nil,
+      snapshotSkippedReason: lowDisk ? ArchiveManifest.snapshotSkippedLowDisk : nil
     )
     try writeManifest(manifest, to: archiveDir)
 
@@ -85,12 +140,58 @@ public struct ArchivePipeline {
     // recovery attempt, which is the path that worked even while this was broken.
     copyWALHistory(into: archiveDir)
 
-    let recovery = runRecovery(event: event, archiveDir: archiveDir)
+    let recovery = runRecovery(event: event, archiveDir: archiveDir, walOnly: lowDisk)
     manifest.recovery = recovery.manifest
     try writeManifest(manifest, to: archiveDir)
     try pruneArchives()
 
-    return RecoveryComplete(archiveDir: archiveDir, recovered: recovery.manifest.recovered)
+    return RecoveryComplete(
+      archiveDir: archiveDir,
+      recovered: recovery.manifest.recovered,
+      exitCode: recovery.manifest.exitCode,
+      failureCategory: recovery.manifest.failureCategory
+    )
+  }
+
+  /// The archive an earlier, unrecovered attempt for `guid` left behind. A
+  /// recovered archive is never reused: re-archiving into it would overwrite
+  /// recovery.json, the only durable copy of the text once the WAL moves on.
+  func existingArchive(forGUID guid: String) -> (dir: URL, manifest: ArchiveManifest)? {
+    guard let urls = try? fileManager.contentsOfDirectory(
+      at: archivesDir,
+      includingPropertiesForKeys: [.isDirectoryKey],
+      options: [.skipsHiddenFiles]
+    ) else {
+      return nil
+    }
+    let decoder = JSONDecoder()
+    for url in urls.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+      let manifestURL = url.appendingPathComponent("manifest.json", isDirectory: false)
+      guard
+        let data = try? Data(contentsOf: manifestURL),
+        let manifest = try? decoder.decode(ArchiveManifest.self, from: data),
+        manifest.guid == guid
+      else {
+        continue
+      }
+      if manifest.recovery?.recovered == true {
+        return nil
+      }
+      let recoveryURL = url.appendingPathComponent("recovery.json", isDirectory: false)
+      if let recoveryData = try? Data(contentsOf: recoveryURL),
+         RecoveredText.isPresent(inRecoveryJSON: recoveryData) {
+        return nil
+      }
+      return (url, manifest)
+    }
+    return nil
+  }
+
+  private func isLowOnDisk() -> Bool {
+    guard minFreeDiskBytes > 0, let free = freeSpaceProbe(archivesDir) else {
+      return false
+    }
+    return free < minFreeDiskBytes
   }
 
   private func copyWALHistory(into archiveDir: URL) {
@@ -128,12 +229,26 @@ public struct ArchivePipeline {
     "\(compactTimestamp(date))-\(rowid)"
   }
 
-  private func snapshotChatDBFamily(to archiveDir: URL) throws -> [String: ArchiveSnapFile] {
+  private func snapshotChatDBFamily(
+    to archiveDir: URL,
+    skipChatDB: Bool
+  ) throws -> [String: ArchiveSnapFile] {
     var files: [String: ArchiveSnapFile] = [:]
 
     for name in ["chat.db", "chat.db-wal", "chat.db-shm"] {
       let source = liveMessagesDir.appendingPathComponent(name, isDirectory: false)
       let destination = archiveDir.appendingPathComponent(name, isDirectory: false)
+      if skipChatDB, name == "chat.db" {
+        // Drop a previous attempt's copy too: recover.sh --wal-only ignores it,
+        // and on a nearly full disk the space matters more.
+        if fileManager.fileExists(atPath: destination.path) {
+          try? fileManager.removeItem(at: destination)
+        }
+        files[name] = ArchiveSnapFile(
+          present: false, size: nil, mtime: nil, sourceMtime: nil, archiveMtime: nil
+        )
+        continue
+      }
       guard fileManager.fileExists(atPath: source.path) else {
         files[name] = ArchiveSnapFile(
           present: false,
@@ -176,7 +291,7 @@ public struct ArchivePipeline {
     return files
   }
 
-  private func runRecovery(event: RetractionDetected, archiveDir: URL) -> RecoveryRun {
+  private func runRecovery(event: RetractionDetected, archiveDir: URL, walOnly: Bool) -> RecoveryRun {
     let startedAt = Date()
     let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
     let stderrURL = archiveDir.appendingPathComponent("recovery.stderr.txt", isDirectory: false)
@@ -188,15 +303,19 @@ public struct ArchivePipeline {
       terminationGrace: terminationGrace,
       outputByteCap: outputByteCap
     )
-    let result = runner.run(
-      executableURL: recoverScriptURL,
-      arguments: [
-        "--handle", event.handle,
-        "--rowid", String(event.rowid),
-        "--json",
-        "--work", archiveDir.path
-      ]
-    )
+    var arguments = [
+      "--handle", event.handle,
+      "--rowid", String(event.rowid),
+      "--json",
+      "--work", archiveDir.path
+    ]
+    if walOnly {
+      // Without --wal-only, recover.sh would see no chat.db in the work dir and
+      // take its own full (non-clone) copy of the live database — the exact
+      // cost the low-disk guard exists to avoid.
+      arguments += ["--wal-only", "--guid", event.guid]
+    }
+    let result = runner.run(executableURL: recoverScriptURL, arguments: arguments)
 
     switch result.outcome {
     case let .launchFailed(message):
@@ -363,6 +482,10 @@ public struct ArchiveManifest: Codable, Equatable {
   public var recovery: ArchiveRecovery?
   public var compactionState: String?
   public var compactedAt: String?
+  /// Why the chat.db clone was not taken (`"low_disk"`); `nil` when it was.
+  public var snapshotSkippedReason: String?
+
+  public static let snapshotSkippedLowDisk = "low_disk"
 
   enum CodingKeys: String, CodingKey {
     case detectedAt = "detected_at"
@@ -377,6 +500,7 @@ public struct ArchiveManifest: Codable, Equatable {
     case recovery
     case compactionState = "compaction_state"
     case compactedAt = "compacted_at"
+    case snapshotSkippedReason = "snapshot_skipped_reason"
   }
 
   public init(
@@ -391,7 +515,8 @@ public struct ArchiveManifest: Codable, Equatable {
     readReceipt: RetractionReadContext? = nil,
     recovery: ArchiveRecovery?,
     compactionState: String? = nil,
-    compactedAt: String? = nil
+    compactedAt: String? = nil,
+    snapshotSkippedReason: String? = nil
   ) {
     self.detectedAt = detectedAt
     self.rowid = rowid
@@ -405,6 +530,7 @@ public struct ArchiveManifest: Codable, Equatable {
     self.recovery = recovery
     self.compactionState = compactionState
     self.compactedAt = compactedAt
+    self.snapshotSkippedReason = snapshotSkippedReason
   }
 
   public init(from decoder: Decoder) throws {
@@ -425,6 +551,9 @@ public struct ArchiveManifest: Codable, Equatable {
     self.recovery = try container.decodeIfPresent(ArchiveRecovery.self, forKey: .recovery)
     self.compactionState = try container.decodeIfPresent(String.self, forKey: .compactionState)
     self.compactedAt = try container.decodeIfPresent(String.self, forKey: .compactedAt)
+    self.snapshotSkippedReason = try container.decodeIfPresent(
+      String.self, forKey: .snapshotSkippedReason
+    )
   }
 }
 
