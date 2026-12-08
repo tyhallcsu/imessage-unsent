@@ -27,7 +27,9 @@ column after the GUID is not TEXT/NULL (an index entry `[guid, rowid]`, or a
 GUID in another table) never yields candidates, and on the heuristic path a
 hit followed within `_INDEX_LOOKAHEAD` bytes by another GUID-shaped ASCII run
 is treated as a GUID-index page (adjacent sorted index cells are only a few
-bytes apart). In a real WAL the heuristic scan also stops at the end of the
+bytes apart). A hit embedded mid-value in a longer TEXT column (a tapback's
+`associated_message_guid` "p:0/<GUID>") is a reference, not the row, and is
+skipped before the heuristic can read a neighbouring row's bytes. In a real WAL the heuristic scan also stops at the end of the
 page holding the GUID, so it never reads into the next frame.
 
 `extract_candidates` still returns `(offset, text)` pairs; each pair is a
@@ -75,6 +77,11 @@ _INDEX_LOOKAHEAD = 16
 _GUID_SHAPED = re.compile(
     rb"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 )
+
+# A tapback/reaction row stores its target as `associated_message_guid`
+# "p:<part>/<GUID>" (or "bp:<GUID>"): the GUID sits mid-value, not at a column
+# start. Such a hit is a reference to the message, never the message row.
+_ASSOCIATED_GUID_PREFIX = re.compile(rb"(?:p:\d+/|bp:)$")
 
 _WAL_MAGICS = (0x377F0682, 0x377F0683)
 
@@ -174,6 +181,10 @@ def extract_candidates(
                 break
             continue
 
+        if _ASSOCIATED_GUID_PREFIX.search(data, max(0, offset - 16), offset) or _embedded_in_text(
+            data, offset, len(needle)
+        ):
+            continue
         page_end = _page_end(offset, page_size)
         after = data[guid_end : min(guid_end + window, page_end)]
         if _looks_like_index_entry(after):
@@ -316,6 +327,39 @@ def _locate_record(
         if fallback is None:
             fallback = (columns, guid_index, header_start)
     return fallback
+
+
+def _embedded_in_text(data: bytes, guid_offset: int, guid_len: int) -> bool:
+    """The GUID lies inside a longer TEXT value of a header-located record.
+
+    E.g. a tapback's `associated_message_guid` "p:0/<GUID>". The bytes from
+    the value's start up to the GUID must be printable ASCII, which keeps a
+    random header-shaped byte run from swallowing a genuine hit.
+    """
+    guid_end = guid_offset + guid_len
+    low = max(0, guid_offset - _MAX_HEADER_SCAN)
+    for header_start in range(guid_offset - 1, low - 1, -1):
+        parsed = _varint(data, header_start, guid_offset)
+        if parsed is None:
+            continue
+        header_size, length = parsed
+        header_end = header_start + header_size
+        if header_size <= length or header_end > guid_offset:
+            continue
+        pos = header_start + length
+        body_pos = header_end
+        while pos < header_end and body_pos < guid_offset:
+            parsed = _varint(data, pos, header_end)
+            if parsed is None or _serial_size(parsed[0]) is None:
+                break
+            serial_type, size = parsed[0], _serial_size(parsed[0]) or 0
+            pos += parsed[1]
+            if serial_type >= 13 and serial_type % 2 and body_pos + size >= guid_end > body_pos + guid_len:
+                prefix = data[body_pos:guid_offset]
+                if all(0x20 <= b < 0x7F for b in prefix):
+                    return True
+            body_pos += size
+    return False
 
 
 def _is_message_shaped(columns: list[tuple[int, int, int]], guid_index: int) -> bool:
