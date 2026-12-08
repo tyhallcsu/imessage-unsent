@@ -18,12 +18,18 @@ public struct NoArchiveDeleter: ArchiveDeleting {
 }
 
 public protocol ArchiveCompacting {
-  func compactArchive(id: String) -> CompactResult
+  func compactArchive(id: String, force: Bool) -> CompactResult
+}
+
+public extension ArchiveCompacting {
+  func compactArchive(id: String) -> CompactResult {
+    compactArchive(id: id, force: false)
+  }
 }
 
 public struct NoArchiveCompactor: ArchiveCompacting {
   public init() {}
-  public func compactArchive(id _: String) -> CompactResult {
+  public func compactArchive(id _: String, force _: Bool) -> CompactResult {
     CompactResult(ok: false, errorMessage: "no compactor configured")
   }
 }
@@ -35,8 +41,8 @@ public struct DaemonArchiveCompactor: ArchiveCompacting {
     self.client = client
   }
 
-  public func compactArchive(id: String) -> CompactResult {
-    client.compact(id: id)
+  public func compactArchive(id: String, force: Bool) -> CompactResult {
+    client.compact(id: id, force: force)
   }
 }
 
@@ -145,14 +151,20 @@ public final class MenuBarModel: ObservableObject {
   /// the History window used to run up to ~50 synchronous socket round-trips
   /// (each success also re-fetching everything) on the main actor in one
   /// click (#149 / G-2).
-  public func compactAllInBackground(ids: [String]) async -> (ok: Int, failed: Int, bytesReclaimed: Int64) {
+  ///
+  /// `force: true` also reclaims archives that recovered nothing; the History
+  /// window only passes it after its second, explicit confirmation.
+  public func compactAllInBackground(
+    ids: [String],
+    force: Bool = false
+  ) async -> (ok: Int, failed: Int, bytesReclaimed: Int64) {
     let compactor = self.archiveCompactor
     let totals = await Task.detached(priority: .utility) { () -> (Int, Int, Int64) in
       var ok = 0
       var failed = 0
       var bytes: Int64 = 0
       for id in ids {
-        let result = compactor.compactArchive(id: id)
+        let result = compactor.compactArchive(id: id, force: force)
         if result.ok {
           ok += 1
           bytes += result.bytesReclaimed
@@ -181,6 +193,16 @@ public final class MenuBarModel: ObservableObject {
     }
     recentRecoveries = Array(historyProvider.recentRecoveries(limit: 5).prefix(5))
     recentEntries = entryProvider.recentEntries(limit: 50)
+  }
+
+  /// `filteredEntries` collapsed to one row per message GUID (see `HistoryGroup`).
+  public var filteredGroups: [HistoryGroup] {
+    HistoryGroup.group(filteredEntries)
+  }
+
+  /// All entries collapsed to one row per message GUID — what the header counts.
+  public var recentGroups: [HistoryGroup] {
+    HistoryGroup.group(recentEntries)
   }
 
   /// Filtered slice of `recentEntries` honoring `searchText`. The match is
@@ -216,8 +238,24 @@ public final class MenuBarModel: ObservableObject {
   /// Returns whether the daemon reported success.
   @discardableResult
   public func delete(id: String) -> Bool {
-    guard archiveDeleter.deleteArchive(id: id) else {
-      lastActionError = "Delete failed — the daemon refused or the archive is already gone."
+    delete(ids: [id])
+  }
+
+  /// Deletes every archive behind a grouped History row. Attempts all of
+  /// them even if one fails; returns true only when every delete succeeded.
+  @discardableResult
+  public func delete(ids: [String]) -> Bool {
+    var failed = 0
+    for id in ids where !archiveDeleter.deleteArchive(id: id) {
+      failed += 1
+    }
+    if failed > 0 {
+      lastActionError = ids.count == 1
+        ? "Delete failed — the daemon refused or the archive is already gone."
+        : "Delete failed for \(failed) of \(ids.count) archives."
+      if failed < ids.count {
+        refresh()
+      }
       return false
     }
     lastActionError = nil
@@ -228,15 +266,51 @@ public final class MenuBarModel: ObservableObject {
   /// Compacts the archive via the daemon — drops chat.db family, keeps
   /// recovered text + manifest. Returns the daemon's `CompactResult`.
   @discardableResult
-  public func compact(id: String) -> CompactResult {
-    let result = archiveCompactor.compactArchive(id: id)
-    if result.ok {
+  public func compact(id: String, force: Bool = false) -> CompactResult {
+    compact(ids: [id], force: force)
+  }
+
+  /// Compacts every archive behind a grouped History row, summing the bytes
+  /// reclaimed. `ok` only when every archive compacted.
+  @discardableResult
+  public func compact(ids: [String], force: Bool = false) -> CompactResult {
+    compact(requests: ids.map { ($0, force) })
+  }
+
+  /// Compacts every compactable archive behind a History row. Each archive
+  /// gets its own `force`: one that recovered nothing needs it, one that
+  /// recovered text doesn't. A recovered row's failed retries would otherwise
+  /// be refused by the daemon (`no_recovered_text`). The caller's confirmation
+  /// alert is the consent for the forced ones.
+  @discardableResult
+  public func compact(group: HistoryGroup) -> CompactResult {
+    compact(requests: group.entries.filter(\.isCompactable).map { ($0.id, !$0.recovered) })
+  }
+
+  private func compact(requests: [(id: String, force: Bool)]) -> CompactResult {
+    var bytes: Int64 = 0
+    var firstError: String?
+    var failed = 0
+    for (id, force) in requests {
+      let result = archiveCompactor.compactArchive(id: id, force: force)
+      if result.ok {
+        bytes += result.bytesReclaimed
+      } else {
+        failed += 1
+        firstError = firstError ?? result.errorMessage
+      }
+    }
+    if failed == 0 {
       lastActionError = nil
       refresh()
-    } else {
-      lastActionError = result.errorMessage ?? "Compact failed."
+      return CompactResult(ok: true, bytesReclaimed: bytes)
     }
-    return result
+    let message = firstError ?? "Compact failed."
+    lastActionError = message
+    if bytes > 0 {
+      refresh()
+    }
+    return CompactResult(ok: false, bytesReclaimed: bytes, errorMessage: message)
   }
 
   public func clearActionError() {

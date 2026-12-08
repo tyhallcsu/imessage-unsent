@@ -380,6 +380,14 @@ Each vector has a failure mode. When all of them fail it's almost always for the
 | 7 — `ec` edit chronology | The message was unsent (full retraction wipes `msi.ec`), the row was hard-deleted, or the edit was a non-text content type (attachment, Tapback) whose typedstream encoding doesn't follow the plain-text NSString pattern. Plain-text edits recover reliably for the lifetime of the row. |
 | 8 — read/delivery receipts | The row is `flagged_only` — the receipt time was never written to this Mac, and no amount of local forensics reconstructs it (check a device backup instead). Also inherently blind on SMS (no receipts exist), unreliable on RCS (carrier-dependent), and non-attributable in group chats (one `date_read` per message, not per participant). |
 
+**`recovered.failure_category` for a WAL miss** (`vectors.wal.history_scanned` = number of `wal-history/` snapshots searched, `0` when the buffer was absent):
+
+| Category | Meaning |
+|---|---|
+| `wal_checkpointed` | No usable candidate in the live WAL and no wal-history snapshot was scanned. |
+| `wal_buffer_miss` | No usable candidate in the live WAL **and** ≥1 wal-history snapshot was scanned without one either: erased before capture, buffer checked. Final, not retried. |
+| `attachment_only` | Every WAL candidate for the GUID is only U+FFFC (plus whitespace): the message was attachment-only and never had a text body. The placeholder is never reported as recovered text. |
+
 ### Practical guidance to maximize recovery rate
 
 1. **Install the daemon and grant Full Disk Access before you ever need it.** The daemon's rolling WAL snapshot buffer (issue #67) is the single biggest win. Without it, recovery is best-effort against whatever the live WAL happens to look like at the moment you query it.

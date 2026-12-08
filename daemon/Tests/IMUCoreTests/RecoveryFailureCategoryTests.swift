@@ -14,6 +14,7 @@ final class RecoveryFailureCategoryTests: XCTestCase {
 
   func testRawValuesAreSnakeCase() {
     XCTAssertEqual(RecoveryFailureCategory.walCheckpointed.rawValue, "wal_checkpointed")
+    XCTAssertEqual(RecoveryFailureCategory.walBufferMiss.rawValue, "wal_buffer_miss")
     XCTAssertEqual(RecoveryFailureCategory.unknownHandle.rawValue, "unknown_handle")
     XCTAssertEqual(RecoveryFailureCategory.notInLocalWAL.rawValue, "not_in_local_wal")
     XCTAssertEqual(RecoveryFailureCategory.attachmentOnly.rawValue, "attachment_only")
@@ -48,5 +49,28 @@ final class RecoveryFailureCategoryTests: XCTestCase {
   func testDecodingUnknownStringFails() {
     let json = #""bogus_value""#.data(using: .utf8)!
     XCTAssertThrowsError(try JSONDecoder().decode(RecoveryFailureCategory.self, from: json))
+  }
+}
+
+extension RecoveryFailureCategoryTests {
+  /// recover.sh writes `wal_buffer_miss` when the live WAL and >=1 wal-history
+  /// snapshot were searched without a usable candidate. It must decode to its
+  /// own case (not `.unknown`) and read differently from `wal_checkpointed`.
+  func testWALBufferMissDecodesAndHasItsOwnWording() throws {
+    let json = #"{"failure_category": "wal_buffer_miss"}"#.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode([String: RecoveryFailureCategory].self, from: json)
+    XCTAssertEqual(decoded["failure_category"], .walBufferMiss)
+    XCTAssertTrue(RecoveryFailureCategory.walBufferMiss.displayMessage.contains("buffer checked"))
+    XCTAssertNotEqual(
+      RecoveryFailureCategory.walBufferMiss.displayMessage,
+      RecoveryFailureCategory.walCheckpointed.displayMessage
+    )
+    XCTAssertNotNil(RecoveryFailureCategory.walBufferMiss.actionableHint)
+  }
+
+  func testAttachmentOnlyDecodesFromRecoverJSON() throws {
+    let json = #"{"failure_category": "attachment_only"}"#.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode([String: RecoveryFailureCategory].self, from: json)
+    XCTAssertEqual(decoded["failure_category"], .attachmentOnly)
   }
 }

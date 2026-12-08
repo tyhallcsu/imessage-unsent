@@ -34,3 +34,14 @@ imu_extract_from_wal_json() {
   lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   python3 "$lib_dir/wal_extract.py" --json "$wal_path" "$guid"
 }
+
+# imu_count_wal_history <dir>
+#
+# Number of *.db-wal snapshots in a wal-history/ buffer dir (0 when absent).
+# Feeds recovery.json `vectors.wal.history_scanned`, so a reader can tell a
+# checkpointed WAL with no buffer from one where the buffer was searched too.
+imu_count_wal_history() {
+  local dir="${1:?usage: imu_count_wal_history <dir>}"
+  [[ -d "$dir" ]] || { printf '0\n'; return; }
+  find "$dir" -maxdepth 1 -type f -name '*.db-wal' 2>/dev/null | wc -l | tr -d ' '
+}

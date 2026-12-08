@@ -7,10 +7,12 @@ import argparse
 import base64
 import json
 import plistlib
+import unicodedata
 from pathlib import Path
 from typing import Any
 
-PLACEHOLDER_SCALARS = {"\uFFFC", "\uFFFD"}
+ATTACHMENT_PLACEHOLDER = "\uFFFC"
+PLACEHOLDER_SCALARS = {ATTACHMENT_PLACEHOLDER, "\uFFFD"}
 
 
 def read_msi_length(path: Path) -> int | None:
@@ -74,6 +76,33 @@ def has_visible_non_whitespace_scalar(text: str) -> bool:
         if scalar.isprintable():
             return True
     return False
+
+
+def is_attachment_placeholder_only(text: str) -> bool:
+    """True when `text` is only U+FFFC (plus whitespace/control padding).
+
+    Messages stores an attachment-only message body as one OBJECT REPLACEMENT
+    CHARACTER per attachment. A WAL candidate made of nothing else is not lost
+    text; the message never had a text body.
+    """
+    found = False
+    for scalar in text:
+        if scalar == ATTACHMENT_PLACEHOLDER:
+            found = True
+        elif not (scalar.isspace() or unicodedata.category(scalar) == "Cc"):
+            return False
+    return found
+
+
+def all_attachment_placeholders(candidates: list[dict[str, Any]]) -> bool:
+    """True when there is at least one candidate and every one is U+FFFC-only."""
+    if not candidates:
+        return False
+    return all(
+        isinstance(candidate.get("text"), str)
+        and is_attachment_placeholder_only(candidate["text"])
+        for candidate in candidates
+    )
 
 
 def normalize_candidate_text(text: str, msi_length: int | None) -> tuple[str, bool]:
