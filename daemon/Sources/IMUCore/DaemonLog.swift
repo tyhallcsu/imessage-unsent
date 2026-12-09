@@ -16,8 +16,13 @@ import Foundation
 ///    log had reached 1.3 MB with exactly one generation — i.e. never rotated.
 ///
 /// So the daemon opens and owns the file itself. The LaunchAgent's stdout/stderr go
-/// to a separate `watcher.err.log`, which only receives crash and runtime output.
+/// to a separate `watcher.err.log`, which nothing rotates — so lines are mirrored to
+/// stdout only when stdout is a terminal or `IMU_LOG_STDOUT=1` is set. Mirroring
+/// unconditionally grew that file to 1.08 MB in ~17 h on a real install.
 public final class DaemonLog {
+  /// Opt-in for non-TTY stdout (e.g. the E2E harness, which captures a pipe).
+  public static let stdoutEnvKey = "IMU_LOG_STDOUT"
+
   /// Rotate when the file exceeds this. One generation is kept (`.1`).
   public static let defaultMaxBytes: Int = 4 * 1024 * 1024
 
@@ -25,6 +30,8 @@ public final class DaemonLog {
   private let saltURL: URL
   private let maxBytes: Int
   private let redact: Bool
+  private let echoToStdout: Bool
+  private let stdoutSink: (String) -> Void
   private let queue = DispatchQueue(label: "com.imu.watcher.log")
   private lazy var salt: Data = Self.loadOrCreateSalt(at: saltURL)
   private var enforcedMode = false
@@ -33,12 +40,30 @@ public final class DaemonLog {
     fileURL: URL,
     saltURL: URL,
     maxBytes: Int = DaemonLog.defaultMaxBytes,
-    redact: Bool = true
+    redact: Bool = true,
+    echoToStdout: Bool = DaemonLog.shouldEchoToStdout(),
+    stdoutSink: @escaping (String) -> Void = DaemonLog.writeToStdout
   ) {
     self.fileURL = fileURL
     self.saltURL = saltURL
     self.maxBytes = maxBytes
     self.redact = redact
+    self.echoToStdout = echoToStdout
+    self.stdoutSink = stdoutSink
+  }
+
+  /// A foreground run in a terminal echoes; launchd (stdout is a file) does not,
+  /// unless explicitly opted in via `IMU_LOG_STDOUT=1`.
+  public static func shouldEchoToStdout(
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    stdoutIsTTY: Bool = isatty(STDOUT_FILENO) == 1
+  ) -> Bool {
+    stdoutIsTTY || environment[stdoutEnvKey] == "1"
+  }
+
+  public static func writeToStdout(_ line: String) {
+    print(line, terminator: "")
+    fflush(stdout)
   }
 
   public func write(_ message: String) {
@@ -49,11 +74,11 @@ public final class DaemonLog {
       rotateIfNeeded()
       append(line)
     }
-    // Also to stdout so `--self-test`, a foreground run, and the E2E harness all
-    // still see output. launchd sends that to watcher.err.log, which is bounded by
-    // being near-empty in normal operation.
-    print(line, terminator: "")
-    fflush(stdout)
+    // Mirror only to a terminal or on explicit opt-in: under launchd stdout is the
+    // unrotated watcher.err.log, and a 1 Hz heartbeat would grow it without bound.
+    if echoToStdout {
+      stdoutSink(line)
+    }
   }
 
   // MARK: - Redaction
