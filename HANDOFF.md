@@ -3,11 +3,27 @@
 Crash-safe state-of-record. If a session died mid-flight, start here, then **re-verify
 everything** — this file is a lead, not a fact.
 
-- **Last updated:** 2026-08-04
-- **Verified position:** `main` @ `53e7462`, clean, 0 open PRs, 9 open issues
-- **Status:** IN PROGRESS — v0.5.0 shipped; post-v0.5 forensics vectors landed
+- **Last updated:** 2026-12-09
+- **Verified position:** `main` @ `501772c` (v0.6.3 version bump), clean, 0 open PRs
+- **Status:** archive-bloat fix verified end to end on a real install; v0.6.3 tag next
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
+
+## Status 2026-12-09 — verified end to end, v0.6.3
+
+**Verified on the user's machine (2026-12-09):**
+- Full Disk Access re-granted; clean daemon restart at 17:11:41Z with 0 permission errors; wal-history capturing.
+- Menu-bar app replaced with a build of `1bd1680` (`0.6.3-dev.1bd1680`); the v0.5.0 app was moved to the session scratchpad, not deleted.
+- Real unsend test: rowid 441588 arrived 03:01:29Z, detected 03:01:58Z, recovery finished 03:02:00Z, `recovered=true`, exactly **1** archive. The archive still held a 1.1 GB `chat.db` clone (only failed archives were slimmed); compacted by hand over the socket (1,137,410,787 bytes logical; recovered text kept in recovery.json/report.txt).
+- #174 (log redaction) and #127 (actionlint) were already closed; the live log has 0 cleartext handles since the 03:57 install.
+
+**Merged 2026-12-09:** #206 stop mirroring every log line into the unrotated `watcher.err.log` (`d2f77e1`), #207 auto-compact archives after a successful recovery, setting `auto_compact_recovered` (`bca6f41`), #208 daemon version 0.6.3 (`501772c`). Combined daemon suite on main: 227 tests, 0 failures.
+
+**Repo hygiene:** deleted local `reconcile/20261205-uncommitted` (junk fixture churn; PR #196 closed; recoverable at `refs/pull/196/head`). Archived 5 merged remote branches as `archive/2026-12-09/*` tags, then deleted them. `fix/imu-a-daemon`, `fix/imu-b-gui-compact`, `fix/imu-f-recover-diag`, `fix/imu-g-wal-extract` were removed outside this session; their tips remain at `refs/pull/{200,201,203,204}/head`.
+
+**Gotcha:** comparing `date/1e9+978307200 > strftime('%s', …)` in sqlite compares an integer to TEXT and is always false. CAST the strftime result to INTEGER.
+
+**Next:** tag `v0.6.3` once main CI is green, publish the draft release, then `make daemon-install` + reinstall the app from the release and re-toggle Full Disk Access. Free disk was 9.7 GB on 2026-12-09, below the 15 GB worker threshold.
 
 ## Status 2026-12-08 — failed-unsend archive bloat
 
@@ -83,7 +99,7 @@ they are missing, the viewer falls back to `progress.seed.json` and badges itsel
 
 ## Current next action
 
-**M1 — #127:** add actionlint to `.github/workflows/ci.yml`, fix what it flags, open a PR.
+**Tag `v0.6.3`** on `501772c` after main CI passes, then reinstall daemon + app from the release and re-toggle Full Disk Access. (#127 actionlint is already done.)
 
 ## Do not do these without a human
 

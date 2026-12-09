@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-08",
+  "updated": "2026-12-09",
   "session": "failed-unsend archive bloat",
   "dashboard": "docs/dashboard/index.html",
   "items": [
@@ -49,9 +49,8 @@
     {
       "id": 7,
       "task": "Reinstall daemon + Full Disk Access re-toggle",
-      "status": "needs_user",
-      "needs": "user",
-      "evidence": "reinstalled from f0c8069 at 03:57; Full Disk Access must be re-toggled again"
+      "status": "done",
+      "evidence": "Full Disk Access re-granted; restart 2026-12-08T17:11:41Z with 0 permission errors"
     },
     {
       "id": 8,
@@ -173,8 +172,19 @@
     {
       "id": 31,
       "task": "Rebuild + install menu-bar app (installed is v0.5.0 from Jul 20; lacks #199/#202)",
-      "status": "pending",
-      "needs": "user OK"
-    }
+      "status": "done",
+      "evidence": "0.6.3-dev.1bd1680 installed 2026-12-08T16:55Z"
+    },
+    { "id": 32, "task": "End-to-end test with a real unsend", "status": "done", "evidence": "rowid 441588: 1 archive, recovered=true" },
+    { "id": 33, "task": "Delete junk local reconcile branch", "status": "done", "evidence": "recoverable at refs/pull/196/head" },
+    { "id": 34, "task": "Archive + delete 5 merged remote branches", "status": "done", "evidence": "tags archive/2026-12-09/*" },
+    { "id": 35, "task": "Compact the test archive", "status": "done", "evidence": "1,137,410,787 bytes logical reclaimed" },
+    { "id": 36, "task": "Auto-compact archives after a successful recovery", "status": "done", "pr": 207, "merge": "bca6f41" },
+    { "id": 37, "task": "Stop echoing every log line into watcher.err.log", "status": "done", "pr": 206, "merge": "d2f77e1" },
+    { "id": 38, "task": "Bump daemon version to 0.6.3", "status": "done", "pr": 208, "merge": "501772c" },
+    { "id": 39, "task": "Tag v0.6.3 + reinstall daemon/app from the release + Full Disk Access re-toggle", "status": "pending", "needs": "user (FDA)" },
+    { "id": 40, "task": "Turn on delete-branch-on-merge", "status": "pending", "needs": "user OK" },
+    { "id": 41, "task": "Review HOLD branch docs/22-legal-and-ethics", "status": "pending" },
+    { "id": 42, "task": "Free disk back above 15 GB", "status": "pending", "evidence": "9.7 GB free 2026-12-09" }
   ]
 }
