@@ -36,6 +36,11 @@ if [[ "$BUILD_FROM_SOURCE" == "1" ]]; then
   swift build --package-path "$ROOT/daemon" -c release
 fi
 mkdir -p "$(dirname "$BIN_DEST")" "$SCRIPTS_DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/imessage-unsent"
+# Older daemons mirrored every log line into watcher.err.log, which nothing
+# rotates. Trim a bloated one to its tail; it is our own (redacted) output.
+if [[ -f "$LOG_PATH" ]] && (( $(stat -f %z "$LOG_PATH") > 1048576 )); then
+  tail -n 1000 "$LOG_PATH" > "$LOG_PATH.tmp" && mv "$LOG_PATH.tmp" "$LOG_PATH"
+fi
 install -m 0755 "$BIN_SRC" "$BIN_DEST"
 rm -rf "$SCRIPTS_DEST"
 mkdir -p "$SCRIPTS_DEST"

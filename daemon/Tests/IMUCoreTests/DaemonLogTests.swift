@@ -181,4 +181,42 @@ extension DaemonLogTests {
       .attributesOfItem(atPath: rotated.path)[.posixPermissions] as? NSNumber
     XCTAssertEqual(mode?.intValue, 0o600, "the rotated generation holds the same data")
   }
+
+  // MARK: - stdout mirroring
+
+  /// Under launchd stdout is the unrotated watcher.err.log; mirroring every line
+  /// there grew it to 1.08 MB in ~17 h on a real install.
+  func testEchoDisabledWritesTheFileButNotStdout() {
+    var echoed: [String] = []
+    let log = DaemonLog(
+      fileURL: logURL, saltURL: saltURL,
+      echoToStdout: false, stdoutSink: { echoed.append($0) }
+    )
+    log.write("heartbeat")
+    XCTAssertTrue(contents().contains("heartbeat"))
+    XCTAssertTrue(echoed.isEmpty, "a non-TTY stdout must not receive the line")
+  }
+
+  func testEchoOptInStillMirrorsTheRedactedLine() {
+    var echoed: [String] = []
+    let log = DaemonLog(
+      fileURL: logURL, saltURL: saltURL,
+      echoToStdout: true, stdoutSink: { echoed.append($0) }
+    )
+    log.write("handle=+15551234567 detected")
+    XCTAssertEqual(echoed.count, 1)
+    XCTAssertTrue(echoed[0].contains("detected"))
+    XCTAssertFalse(echoed[0].contains("+15551234567"), "the echo is redacted too")
+  }
+
+  func testEchoDecisionIsTTYOrExplicitOptIn() {
+    XCTAssertFalse(DaemonLog.shouldEchoToStdout(environment: [:], stdoutIsTTY: false))
+    XCTAssertTrue(DaemonLog.shouldEchoToStdout(environment: [:], stdoutIsTTY: true))
+    XCTAssertTrue(DaemonLog.shouldEchoToStdout(
+      environment: [DaemonLog.stdoutEnvKey: "1"], stdoutIsTTY: false
+    ))
+    XCTAssertFalse(DaemonLog.shouldEchoToStdout(
+      environment: [DaemonLog.stdoutEnvKey: "0"], stdoutIsTTY: false
+    ))
+  }
 }

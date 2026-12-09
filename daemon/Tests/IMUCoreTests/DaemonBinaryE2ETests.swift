@@ -161,6 +161,9 @@ final class DaemonBinaryE2ETests: XCTestCase {
     process.executableURL = binary
     var env = ProcessInfo.processInfo.environment
     env["HOME"] = fakeHome.path
+    // stdout is a file here, not a TTY: opt in so captureLog() still has the
+    // daemon's lines for failure diagnostics.
+    env[DaemonLog.stdoutEnvKey] = "1"
     process.environment = env
     // CWD = repo root so the daemon's `defaultRecoverScriptURL` finds
     // ./scripts/recover.sh on its first lookup.
