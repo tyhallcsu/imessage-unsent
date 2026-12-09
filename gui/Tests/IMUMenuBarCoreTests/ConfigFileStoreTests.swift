@@ -77,9 +77,11 @@ final class ConfigFileStoreTests: XCTestCase {
     let parsed = ConfigFileStore.parse("""
     archive_retention = 25
     keep_failed_snapshots = true
+    auto_compact_recovered = false
     min_free_disk_gb = 12
     """)
     XCTAssertTrue(parsed.keepFailedSnapshots)
+    XCTAssertFalse(parsed.autoCompactRecovered)
     XCTAssertEqual(parsed.minFreeDiskGB, 12)
     XCTAssertEqual(ConfigFileStore.parse(ConfigFileStore.serialize(parsed)), parsed)
 
@@ -88,6 +90,7 @@ final class ConfigFileStoreTests: XCTestCase {
     XCTAssertTrue(settingsRetentionChoices.contains(defaults.archiveRetention),
                   "the default must be selectable in the retention picker")
     XCTAssertFalse(defaults.keepFailedSnapshots)
+    XCTAssertTrue(defaults.autoCompactRecovered)
     XCTAssertEqual(defaults.minFreeDiskGB, 5)
   }
 

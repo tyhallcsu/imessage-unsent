@@ -4,7 +4,10 @@ import Foundation
 /// the retry/terminal/slim policy is testable end to end.
 ///
 /// Policy per event:
-/// - recovered → `markRecovered`; the archive is left untouched.
+/// - recovered → `markRecovered`, then compact (drop the chat.db family and
+///   wal-history, keep manifest/recovery.json/report.txt) unless
+///   `auto_compact_recovered` is off. A compaction failure is logged only; it
+///   never fails or retries the event.
 /// - clean diagnosis (`RecoveryComplete.isTerminalDiagnosis`) → `markTerminal`,
 ///   then slim. Retrying `wal_checkpointed` cannot bring the frame back, and
 ///   each retry used to cost a new 1.1 GB archive.
@@ -22,6 +25,11 @@ public struct RetractionEventProcessor {
   public let archivePipeline: ArchivePipeline
   /// `keep_failed_snapshots`: skip slimming and keep the full chat.db clone.
   public let keepFailedSnapshots: Bool
+  /// `auto_compact_recovered`: compact an archive once its text is recovered.
+  public let autoCompactRecovered: Bool
+  /// Compaction step for recovered archives; injectable so tests can force a
+  /// failure. Defaults to `ArchiveCompactor.compact(archiveDir:force: false)`.
+  public let compactRecovered: (URL) throws -> ArchiveCompactionResult
   public let log: (String) -> Void
   /// Detection time handed to `archive()`; injectable so tests can prove a
   /// retry reuses the first directory rather than coincidentally hitting it.
@@ -31,12 +39,18 @@ public struct RetractionEventProcessor {
     detector: RetractionDetector,
     archivePipeline: ArchivePipeline,
     keepFailedSnapshots: Bool = false,
+    autoCompactRecovered: Bool = true,
+    compactRecovered: @escaping (URL) throws -> ArchiveCompactionResult = {
+      try ArchiveCompactor.compact(archiveDir: $0, force: false)
+    },
     log: @escaping (String) -> Void = { _ in },
     clock: @escaping () -> Date = Date.init
   ) {
     self.detector = detector
     self.archivePipeline = archivePipeline
     self.keepFailedSnapshots = keepFailedSnapshots
+    self.autoCompactRecovered = autoCompactRecovered
+    self.compactRecovered = compactRecovered
     self.log = log
     self.clock = clock
   }
@@ -75,6 +89,7 @@ public struct RetractionEventProcessor {
       } catch {
         log("dedup state save failed guid=\(event.guid) error=\(error.localizedDescription)")
       }
+      compactIfAllowed(complete.archiveDir)
       return .recovered(archiveDir: complete.archiveDir)
     }
 
@@ -95,6 +110,23 @@ public struct RetractionEventProcessor {
       return .willRetry(archiveDir: complete.archiveDir)
     }
     return .terminal(archiveDir: complete.archiveDir, slimmed: slimIfAllowed(complete.archiveDir))
+  }
+
+  /// The text is safely in recovery.json/report.txt, so the ~1 GB clone and
+  /// wal-history are dead weight. Best effort: errors are logged, not thrown.
+  private func compactIfAllowed(_ archiveDir: URL) {
+    guard autoCompactRecovered else {
+      return
+    }
+    do {
+      let result = try compactRecovered(archiveDir)
+      log(
+        "compacted archive dir=\(archiveDir.lastPathComponent) "
+          + "bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)"
+      )
+    } catch {
+      log("compact skipped dir=\(archiveDir.lastPathComponent) error=\(error.localizedDescription)")
+    }
   }
 
   private func slimIfAllowed(_ archiveDir: URL) -> Bool {
