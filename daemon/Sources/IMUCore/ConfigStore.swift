@@ -18,6 +18,11 @@ public struct DaemonConfig: Equatable {
   /// archive's chat.db and chat.db-shm (`compaction_state = "slimmed"`) and
   /// keeps chat.db-wal, wal-history/ and the reports.
   public var keepFailedSnapshots: Bool
+  /// Compact an archive once its text is recovered. Default `true`: the daemon
+  /// deletes the chat.db family, wal-history/ and scan intermediates and keeps
+  /// manifest.json, recovery.json, recovery.stderr.txt and report.txt
+  /// (`compaction_state = "compacted"`).
+  public var autoCompactRecovered: Bool
   /// Below this many GB (10^9 bytes) free on the archives volume, the daemon
   /// skips the chat.db clone and runs recover.sh in WAL-only mode. `0` disables.
   public var minFreeDiskGB: Int
@@ -30,6 +35,7 @@ public struct DaemonConfig: Equatable {
     archiveRetention: Int = 25,
     monitoringGraceSeconds: Int = 300,
     keepFailedSnapshots: Bool = false,
+    autoCompactRecovered: Bool = true,
     minFreeDiskGB: Int = 5,
     notifications: NotificationConfig = NotificationConfig(),
     experimental: ExperimentalConfig = ExperimentalConfig()
@@ -39,6 +45,7 @@ public struct DaemonConfig: Equatable {
     self.archiveRetention = archiveRetention
     self.monitoringGraceSeconds = monitoringGraceSeconds
     self.keepFailedSnapshots = keepFailedSnapshots
+    self.autoCompactRecovered = autoCompactRecovered
     self.minFreeDiskGB = minFreeDiskGB
     self.notifications = notifications
     self.experimental = experimental
@@ -135,6 +142,7 @@ public struct ConfigStore {
     lines.append("archive_retention = \(config.archiveRetention)")
     lines.append("monitoring_grace_seconds = \(config.monitoringGraceSeconds)")
     lines.append("keep_failed_snapshots = \(config.keepFailedSnapshots)")
+    lines.append("auto_compact_recovered = \(config.autoCompactRecovered)")
     lines.append("min_free_disk_gb = \(config.minFreeDiskGB)")
     lines.append("")
     lines.append("[notifications]")
@@ -252,6 +260,10 @@ public struct ConfigStore {
       case "keep_failed_snapshots":
         if let value = parseBool(parts[1]) {
           config.keepFailedSnapshots = value
+        }
+      case "auto_compact_recovered":
+        if let value = parseBool(parts[1]) {
+          config.autoCompactRecovered = value
         }
       case "min_free_disk_gb":
         // Clamped like monitoring_grace_seconds: a negative value is a typo,

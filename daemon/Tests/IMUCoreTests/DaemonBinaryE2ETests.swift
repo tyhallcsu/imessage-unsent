@@ -45,7 +45,10 @@ final class DaemonBinaryE2ETests: XCTestCase {
     // NOTE: monitoring_grace_seconds is a TOP-LEVEL key, so it must precede the
     // [notifications] header — inside the section the parser routes it to the
     // notification handler and silently drops it.
-    try "monitoring_grace_seconds = 4000000000\n[notifications]\nshow = false\n"
+    // auto_compact_recovered = false keeps the recovered archive whole, so the
+    // wal-history/ assertion below can still see the copied buffer; it also
+    // proves the key reaches the real binary through config.
+    try "monitoring_grace_seconds = 4000000000\nauto_compact_recovered = false\n[notifications]\nshow = false\n"
       .write(to: configURL, atomically: true, encoding: .utf8)
 
     try buildFixture(into: fakeHome.appendingPathComponent("Library/Messages", isDirectory: true))

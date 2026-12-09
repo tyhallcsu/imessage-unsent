@@ -12,9 +12,11 @@ public struct SettingsConfig: Equatable {
   /// GUI does not model is silently dropped — which would have reset the #160
   /// backfill escape hatch the moment a user toggled an unrelated setting.
   public var monitoringGraceSeconds: Int
-  /// Mirrored for the same reason: `keep_failed_snapshots` / `min_free_disk_gb`
-  /// are daemon-only knobs that a GUI save must not reset.
+  /// Mirrored for the same reason: `keep_failed_snapshots` /
+  /// `auto_compact_recovered` / `min_free_disk_gb` are daemon-only knobs that a
+  /// GUI save must not reset.
   public var keepFailedSnapshots: Bool
+  public var autoCompactRecovered: Bool
   public var minFreeDiskGB: Int
   public var notifications: SettingsNotifications
   public var experimental: SettingsExperimental
@@ -25,6 +27,7 @@ public struct SettingsConfig: Equatable {
     archiveRetention: Int = 25,
     monitoringGraceSeconds: Int = 300,
     keepFailedSnapshots: Bool = false,
+    autoCompactRecovered: Bool = true,
     minFreeDiskGB: Int = 5,
     notifications: SettingsNotifications = SettingsNotifications(),
     experimental: SettingsExperimental = SettingsExperimental()
@@ -34,6 +37,7 @@ public struct SettingsConfig: Equatable {
     self.archiveRetention = archiveRetention
     self.monitoringGraceSeconds = monitoringGraceSeconds
     self.keepFailedSnapshots = keepFailedSnapshots
+    self.autoCompactRecovered = autoCompactRecovered
     self.minFreeDiskGB = minFreeDiskGB
     self.notifications = notifications
     self.experimental = experimental

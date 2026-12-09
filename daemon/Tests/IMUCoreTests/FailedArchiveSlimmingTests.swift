@@ -207,7 +207,8 @@ final class FailedArchiveSlimmingTests: XCTestCase {
       echo '{"schema_version":1,"recovered":{"text_b64":"\(text)","source":"wal"}}'
       """
     )
-    let processor = makeProcessor(detector: detector, script: script)
+    // Auto-compact off, so the clone is still there for slim to refuse.
+    let processor = makeProcessor(detector: detector, script: script, autoCompactRecovered: false)
 
     let outcomes = try runDetectCycle(detector: detector, processor: processor)
 
@@ -222,6 +223,73 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     }
     XCTAssertTrue(FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("chat.db").path))
     XCTAssertTrue(FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("chat.db-shm").path))
+  }
+
+  // MARK: - Auto-compact after a successful recovery
+
+  func testRecoveredArchiveIsCompactedAutomatically() throws {
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-autocompact")
+    let detector = try fixture.makeDetector()
+    let processor = makeProcessor(detector: detector, script: try makeRecoveredScript())
+
+    let outcomes = try runDetectCycle(detector: detector, processor: processor)
+
+    guard case let .recovered(archiveDir) = outcomes.first else {
+      return XCTFail("expected recovered, got \(outcomes)")
+    }
+    let fm = FileManager.default
+    for name in ["chat.db", "chat.db-shm", "chat.db-wal", "wal-history", "wal-hits.txt"] {
+      XCTAssertFalse(fm.fileExists(atPath: archiveDir.appendingPathComponent(name).path), name)
+    }
+    for name in ["manifest.json", "recovery.json", "report.txt"] {
+      XCTAssertTrue(fm.fileExists(atPath: archiveDir.appendingPathComponent(name).path), name)
+    }
+    let recovery = try Data(contentsOf: archiveDir.appendingPathComponent("recovery.json"))
+    XCTAssertTrue(RecoveredText.isPresent(inRecoveryJSON: recovery))
+    let manifest = try readJSON(archiveDir.appendingPathComponent("manifest.json"))
+    XCTAssertEqual(manifest["compaction_state"] as? String, "compacted")
+    XCTAssertEqual(try detector.detect(), [], "a recovered event must not be re-archived")
+  }
+
+  func testAutoCompactRecoveredOffKeepsChatDB() throws {
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-autocompact-off")
+    let detector = try fixture.makeDetector()
+    let processor = makeProcessor(
+      detector: detector, script: try makeRecoveredScript(), autoCompactRecovered: false
+    )
+
+    let outcomes = try runDetectCycle(detector: detector, processor: processor)
+
+    guard case let .recovered(archiveDir) = outcomes.first else {
+      return XCTFail("expected recovered, got \(outcomes)")
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("chat.db").path))
+    XCTAssertNil(try readJSON(archiveDir.appendingPathComponent("manifest.json"))["compaction_state"])
+  }
+
+  func testCompactionFailureStillMarksTheEventProcessed() throws {
+    struct InjectedFailure: Error {}
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-autocompact-fail")
+    let detector = try fixture.makeDetector()
+    var logged: [String] = []
+    let processor = makeProcessor(
+      detector: detector,
+      script: try makeRecoveredScript(),
+      compactRecovered: { _ in throw InjectedFailure() },
+      log: { logged.append($0) }
+    )
+
+    let outcomes = try runDetectCycle(detector: detector, processor: processor)
+
+    guard case let .recovered(archiveDir) = outcomes.first else {
+      return XCTFail("expected recovered despite the compaction error, got \(outcomes)")
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("chat.db").path))
+    XCTAssertTrue(logged.contains { $0.hasPrefix("compact skipped dir=") }, "\(logged)")
+    XCTAssertEqual(try detector.detect(), [], "a compaction error must not retry the event")
+    let persisted = try DetectorStateStore(url: fixture.stateURL).load()
+    XCTAssertTrue(persisted.processedGUIDs.contains("synthetic-guid-autocompact-fail"))
+    XCTAssertEqual(try archiveDirectories().count, 1)
   }
 
   func testRecoveredArchiveIsNotReusedByALaterAttempt() throws {
@@ -340,27 +408,32 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     let defaults = DaemonConfig()
     XCTAssertEqual(defaults.archiveRetention, 25)
     XCTAssertFalse(defaults.keepFailedSnapshots)
+    XCTAssertTrue(defaults.autoCompactRecovered)
     XCTAssertEqual(defaults.minFreeDiskGB, 5)
 
     let parsed = ConfigStore.parse(
       """
       keep_failed_snapshots = true
+      auto_compact_recovered = false
       min_free_disk_gb = 12
       """
     )
     XCTAssertTrue(parsed.keepFailedSnapshots)
+    XCTAssertFalse(parsed.autoCompactRecovered)
     XCTAssertEqual(parsed.minFreeDiskGB, 12)
 
     let invalid = ConfigStore.parse(
       """
       keep_failed_snapshots = "maybe"
+      auto_compact_recovered = "maybe"
       min_free_disk_gb = -3
       """
     )
     XCTAssertFalse(invalid.keepFailedSnapshots)
+    XCTAssertTrue(invalid.autoCompactRecovered)
     XCTAssertEqual(invalid.minFreeDiskGB, 5)
 
-    let roundTrip = DaemonConfig(keepFailedSnapshots: true, minFreeDiskGB: 0)
+    let roundTrip = DaemonConfig(keepFailedSnapshots: true, autoCompactRecovered: false, minFreeDiskGB: 0)
     XCTAssertEqual(ConfigStore.parse(ConfigStore.serialize(roundTrip)), roundTrip)
   }
 
@@ -374,6 +447,11 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     detector: RetractionDetector,
     script: URL,
     keepFailedSnapshots: Bool = false,
+    autoCompactRecovered: Bool = true,
+    compactRecovered: @escaping (URL) throws -> ArchiveCompactionResult = {
+      try ArchiveCompactor.compact(archiveDir: $0, force: false)
+    },
+    log: @escaping (String) -> Void = { _ in },
     clock: @escaping () -> Date = Date.init
   ) -> RetractionEventProcessor {
     let pipeline: ArchivePipeline
@@ -391,6 +469,9 @@ final class FailedArchiveSlimmingTests: XCTestCase {
       detector: detector,
       archivePipeline: pipeline,
       keepFailedSnapshots: keepFailedSnapshots,
+      autoCompactRecovered: autoCompactRecovered,
+      compactRecovered: compactRecovered,
+      log: log,
       clock: clock
     )
   }
@@ -458,6 +539,24 @@ final class FailedArchiveSlimmingTests: XCTestCase {
       )
     )
     try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"))
+  }
+
+  /// A recover.sh stand-in that recovers synthetic text and leaves the scan
+  /// intermediates compaction should drop.
+  private func makeRecoveredScript() throws -> URL {
+    let text = Data("synthetic recovered text".utf8).base64EncodedString()
+    return try makeScript(
+      "recover-recovered.sh",
+      body: """
+      #!/usr/bin/env bash
+      while [[ $# -gt 0 ]]; do [[ $1 == --work ]] && WORK=$2; shift; done
+      mkdir -p "$WORK/wal-history"
+      echo synthetic > "$WORK/wal-history/1.db-wal"
+      echo synthetic > "$WORK/report.txt"
+      echo synthetic > "$WORK/wal-hits.txt"
+      echo '{"schema_version":1,"recovered":{"text_b64":"\(text)","source":"wal"}}'
+      """
+    )
   }
 
   private func makeScript(_ name: String, body: String) throws -> URL {

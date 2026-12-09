@@ -31,6 +31,8 @@ final class WatcherDaemon {
   private var monitoringGraceWindow: TimeInterval = RetractionDetector.defaultMonitoringGraceWindow
   /// From config (`keep_failed_snapshots`); off = slim unrecovered archives.
   private var keepFailedSnapshots = false
+  /// From config (`auto_compact_recovered`); on = compact recovered archives.
+  private var autoCompactRecovered = true
   private var lastWalSize: Int64 = 0
   private var stopped = false
   // Detection + archiving run here, NOT on the FSWatcher queue (#143): a
@@ -54,6 +56,7 @@ final class WatcherDaemon {
     let config = try ConfigStore(url: configURL).load()
     monitoringGraceWindow = TimeInterval(config.monitoringGraceSeconds)
     keepFailedSnapshots = config.keepFailedSnapshots
+    autoCompactRecovered = config.autoCompactRecovered
     daemonLog = DaemonLog(
       fileURL: defaultDaemonLogURL(),
       saltURL: expandTilde(config.dataDir)
@@ -287,6 +290,7 @@ final class WatcherDaemon {
           detector: detector,
           archivePipeline: archivePipeline,
           keepFailedSnapshots: keepFailedSnapshots,
+          autoCompactRecovered: autoCompactRecovered,
           log: { [weak self] in self?.log($0) }
         )
         do {

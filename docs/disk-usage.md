@@ -6,7 +6,7 @@ This page explains what an archive holds, what it costs on disk, and how to
 reclaim space. Nothing here ever touches `~/Library/Messages`; the daemon only
 reads from it.
 
-> Settings named below (`keep_failed_snapshots`, `min_free_disk_gb`, and the
+> Settings named below (`keep_failed_snapshots`, `auto_compact_recovered`, `min_free_disk_gb`, and the
 > new `archive_retention` default) apply to daemons built from the release that
 > includes this policy. Installed daemons do not update themselves; see
 > [Upgrading the daemon](#upgrading-the-daemon).
@@ -22,6 +22,15 @@ reads from it.
 | `report.txt`, `candidates.tsv`, `msi.*`, `wal-hits.txt`, `ab.bin` | Recovery working output. May contain message content. | Kilobytes. |
 
 The `chat.db` clone dominates. Everything else is small.
+
+After a successful recovery the daemon compacts the archive automatically: it
+deletes the `chat.db` family, `wal-history/` and the scan intermediates and
+keeps only `manifest.json`, `recovery.json`, `recovery.stderr.txt` and
+`report.txt` (`compaction_state = "compacted"`). A recovered archive therefore
+costs tens of kilobytes, not the size of `chat.db`. The recovered text stays in
+`recovery.json` and `report.txt`. Set `auto_compact_recovered = false` to keep
+the full archive. A compaction error is logged and does not affect the event,
+which stays recovered and is not retried.
 
 ## Clone semantics: why one archive is cheaper than it looks
 
@@ -72,7 +81,9 @@ In order of effort:
 
 1. **Compact all** (menu bar app, History). Removes the `chat.db` family and
    WAL history from archives that already have recovered text, keeping the text
-   and reports. Failed archives are skipped unless you confirm a second time
+   and reports. With `auto_compact_recovered = true` (the default) the daemon
+   already does this for new recovered archives, so this mostly matters for
+   archives from older builds or with the setting off. Failed archives are skipped unless you confirm a second time
    that you want to force-compact them, because for those the clone may be the
    only remaining source.
 2. **Lower `archive_retention`.** The daemon deletes the oldest archives beyond
@@ -115,6 +126,7 @@ Restart the daemon after hand edits.
 | --- | --- | --- |
 | `archive_retention` | `25` | Number of archives to keep; older ones are deleted. |
 | `keep_failed_snapshots` | `false` | Keep the `chat.db`/`-shm` copies of events that finally failed. |
+| `auto_compact_recovered` | `true` | Compact an archive once its text is recovered (keeps only the manifest, `recovery.json`, `recovery.stderr.txt` and `report.txt`). `false` keeps the full archive. |
 | `min_free_disk_gb` | `5` | Skip the `chat.db` clone when free space is below this many GB. |
 
 ## Troubleshooting: "my disk filled up"
