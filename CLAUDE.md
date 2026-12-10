@@ -81,7 +81,7 @@ docs/architecture.md                       # high-level component diagrams
 docs/recovery-vectors.md                   # per-vector deep-dive + failure modes
 docs/FABLE5-ULTRACODE-REVIEW.md            # 2026-07 evidence-based review + findings
 docs/release-process.md                    # how to cut a release
-# NOTE: docs/legal-and-ethics.md does not exist yet — planned in #22/#56 (unmerged)
+docs/legal-and-ethics.md                   # legal & ethics statement (#22) — not legal advice
 docs/code-signing.md                       # Apple Developer ID pipeline
 scripts/recover.sh                         # entry point for the bash pipeline
 scripts/lib/                               # vector helpers (snapshot/scan/wal/decode)
