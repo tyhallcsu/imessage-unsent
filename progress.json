@@ -194,8 +194,8 @@
     { "id": 48, "task": "Sync dashboard, HANDOFF, progress.json", "status": "done" },
     { "id": 49, "task": "#26 roadmap issue: add v0.6.3 milestones", "status": "pending" },
     { "id": 50, "task": "Cut v0.6.4 after round 2", "status": "pending", "needs": "user OK" },
-    { "id": 51, "task": "wal_extract.py: follow SQLite overflow chains (long messages)", "status": "pending", "evidence": "item 29 root cause" },
-    { "id": 52, "task": "Failure category overflow_unfollowed + warnings in report", "status": "pending" },
-    { "id": 53, "task": "Docs: disclose >4 KB message limit", "status": "pending" }
+    { "id": 51, "task": "wal_extract.py: follow SQLite overflow chains (long messages)", "status": "done", "evidence": "#217 merged bf57930; re-run on archive 440485 recovered all 5,784 chars from the archived WAL and both wal-history snapshots (2026-12-10)" },
+    { "id": 52, "task": "Failure category overflow_unfollowed + warnings in report", "status": "done", "evidence": "#217: recover.sh + wal-stats.json; daemon/GUI enums + terminal category" },
+    { "id": 53, "task": "Docs: disclose >4 KB message limit", "status": "done", "evidence": "#217: README Limitations + docs/recovery-vectors.md" }
   ]
 }
