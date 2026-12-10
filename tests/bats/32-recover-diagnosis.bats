@@ -200,3 +200,55 @@ print(json.dumps(value) if isinstance(value, (dict, list, bool)) or value is Non
   [ "$(json_field recovered.source)" = "wal" ]
   [[ "$(printf '%s\n' "$output" | tail -n 1)" != *'"failure_category"'* ]]
 }
+
+# A ~5.8K-char synthetic row whose record spills onto SQLite overflow pages
+# (tests/python/synthetic_overflow_wal.py builds it with lorem filler).
+write_overflow_wal() {
+  local dir="${1:?usage: write_overflow_wal <dir> <guid> [extra builder args...]}"
+  local guid="${2:?}"
+  shift 2
+  python3 "$REPO_DIR/tests/python/synthetic_overflow_wal.py" --out "$dir" --guid "$guid" "$@"
+}
+
+@test "--wal-only: a row on a complete overflow chain is recovered in full" {
+  local root expected text
+  root="$(imu_test_root)/overflow-followed"
+  setup_fixture_recover_env "$root"
+  expected=$(write_overflow_wal "$IMU_TEST_WORK" "$EXPECTED_GUID")
+
+  run_recover --wal-only --guid "$EXPECTED_GUID"
+
+  [ "$status" -eq 0 ]
+  text=$(json_field recovered.text_b64 | python3 -c 'import base64, sys; print(base64.b64decode(sys.stdin.read()).decode())')
+  [ "$text" = "$expected" ]
+  [ "${#text}" -eq 5800 ]
+}
+
+@test "--wal-only: overflow chain page missing from the WAL is overflow_unfollowed" {
+  local root
+  root="$(imu_test_root)/overflow-unfollowed"
+  setup_fixture_recover_env "$root"
+  write_overflow_wal "$IMU_TEST_WORK" "$EXPECTED_GUID" --drop-chain-page 1 >/dev/null
+
+  run_recover --wal-only --guid "$EXPECTED_GUID"
+
+  [ "$status" -eq 0 ]
+  [ "$(json_field recovered.text_b64)" = "null" ]
+  [ "$(json_field recovered.failure_category)" = "overflow_unfollowed" ]
+  [[ "$output" == *"overflow chain no WAL copy could complete"* ]]
+}
+
+@test "overflow_unfollowed wins over wal_buffer_miss when history was scanned too" {
+  local root
+  root="$(imu_test_root)/overflow-unfollowed-history"
+  setup_fixture_recover_env "$root"
+  mkdir -p "$IMU_TEST_WORK/wal-history"
+  write_overflow_wal "$IMU_TEST_WORK" "$EXPECTED_GUID" --drop-chain-page 0 >/dev/null
+  write_unrelated_wal "$IMU_TEST_WORK/wal-history/1.db-wal"
+
+  run_recover --wal-only --guid "$EXPECTED_GUID"
+
+  [ "$status" -eq 0 ]
+  [ "$(json_field vectors.wal.history_scanned)" = "1" ]
+  [ "$(json_field recovered.failure_category)" = "overflow_unfollowed" ]
+}

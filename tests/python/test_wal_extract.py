@@ -365,9 +365,10 @@ def test_real_wal_inline_and_body_differ_both_emitted(repo_root, tmp_path):
     ]
 
 
-def test_real_wal_overflowing_text_warns_instead_of_garbage(repo_root, tmp_path, capsys):
+def test_real_wal_overflowing_text_follows_chain_instead_of_garbage(repo_root, tmp_path, capsys):
     """A text value too big for the leaf page spills onto overflow pages; the
-    extractor must not splice the overflow pointer and foreign bytes into it."""
+    extractor follows the chain instead of splicing the overflow pointer and
+    foreign bytes into it (or dropping it). See test_wal_overflow.py."""
     mod = _load_module(repo_root)
     huge = "synthetic message 8 " * 400  # ~8 KB > one 4 KB page
     rows = [(_guid(8), huge, 1, None, None)]
@@ -376,8 +377,8 @@ def test_real_wal_overflowing_text_warns_instead_of_garbage(repo_root, tmp_path,
         results = mod.extract_candidates(wal, _guid(8))
     finally:
         conn.close()
-    assert results == []
-    assert "overflow page" in capsys.readouterr().err
+    assert [c.text for c in results] == [huge]
+    assert "overflow" not in capsys.readouterr().err
 
 
 def test_real_wal_cli_json_reports_text_source(repo_root, tmp_path):
