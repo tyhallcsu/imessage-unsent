@@ -176,7 +176,7 @@ struct HistoryWindow: View {
   @ViewBuilder
   private var summaryBar: some View {
     // Total / Recovered / Not recoverable count unique unsends (retries of one
-    // GUID are one event); Disk sums every archive actually on disk.
+    // GUID are one event); Disk is an "up to" figure — clones share blocks (#190).
     let groups = model.recentGroups
     let aggregate = archiveStats.provider.aggregate(forArchiveIds: model.recentEntries.map { $0.id })
     let recovered = groups.filter { $0.recovered }.count
@@ -185,7 +185,8 @@ struct HistoryWindow: View {
 
     HStack(spacing: 16) {
       summaryItem(label: "Total", value: "\(groups.count)")
-      summaryItem(label: "Disk", value: aggregate.humanSize)
+      summaryItem(label: "Disk (up to)", value: aggregate.humanSize,
+                  help: "Up to \(aggregate.humanSize) logical: APFS clones share blocks with chat.db, so deleting archives usually frees less. Measure real space with df.")
       if recovered > 0 { summaryItem(label: "Recovered", value: "\(recovered)") }
       if compacted > 0 { summaryItem(label: "Compacted", value: "\(compacted)") }
       if notRecoverable > 0 { summaryItem(label: "Not recoverable", value: "\(notRecoverable)") }
@@ -200,12 +201,13 @@ struct HistoryWindow: View {
     .padding(.bottom, 8)
   }
 
-  private func summaryItem(label: String, value: String) -> some View {
+  private func summaryItem(label: String, value: String, help: String? = nil) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       Text(value).font(.callout).fontWeight(.semibold).monospacedDigit()
       Text(label).font(.caption2).foregroundStyle(.secondary)
     }
     .accessibilityElement(children: .combine)
+    .help(help ?? "")
   }
 
   @ViewBuilder

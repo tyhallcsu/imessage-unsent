@@ -54,7 +54,7 @@ struct RecoveryRowView: View {
             Text(archiveStats.humanSize)
               .font(.caption)
               .foregroundStyle(.secondary)
-              .help("Archive size on disk: \(archiveStats.bytes) bytes across \(archiveStats.fileCount) files")
+              .help("Archive size on disk, up to \(archiveStats.bytes) bytes (logical) across \(archiveStats.fileCount) files; APFS clones share blocks, so deleting it usually frees less")
           }
           if attemptCount > 1 {
             Text("·")
