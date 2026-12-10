@@ -4,10 +4,16 @@ Crash-safe state-of-record. If a session died mid-flight, start here, then **re-
 everything** — this file is a lead, not a fact.
 
 - **Last updated:** 2026-12-10
-- **Verified position:** `main` @ `98bb1ec`, v0.6.3 installed; 1 open PR (#210, needs a second human reviewer)
-- **Status:** round 2 merged (#211–#215); next is the overflow-page fix (progress items 51–53)
+- **Verified position:** `main` @ `bf57930`, v0.6.3 installed; 1 open PR (#210, needs a second human reviewer)
+- **Status:** round 3 merged (#217 overflow chains); next is v0.6.4 (needs OK) + reinstall
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
+
+## Status 2026-12-10 — round 3: long messages (overflow chains)
+
+- **#217 merged (`bf57930`):** `wal_extract.py` now follows SQLite overflow-page chains (newest frame at/before the message's commit, then newest in WAL, then the archived `chat.db` as fallback; hop limit + cycle guard). New failure category `overflow_unfollowed` when a chain can't be completed, recognised by daemon + GUI and treated as terminal. README + `docs/recovery-vectors.md` disclose the limit. Review gate passed round 1; all 8 CI jobs green.
+- **Verified on the real failed archive (rowid 440485):** the new extractor returned 1 candidate of 5,784 chars (matches `otr.0.le`) from the archived WAL and from both wal-history snapshots, `overflow_followed=2`, no fallback DB needed. Only lengths were printed, never text.
+- Workers: imu-overflow (tyler2), imu-overflow-swift (apbpa), reviewer (tyler2).
 
 ## Status 2026-12-10 — round 2: archive caps, Doctor disk checks, overflow root cause
 
@@ -116,7 +122,7 @@ they are missing, the viewer falls back to `progress.seed.json` and badges itsel
 
 ## Current next action
 
-**Follow SQLite overflow chains in `scripts/lib/wal_extract.py`** (progress items 51–53), then re-run recovery on archive `2026-12-07T003328Z-440485`. After that: cut v0.6.4 (needs your OK) and reinstall + re-toggle Full Disk Access. #210 waits for a second human reviewer.
+**Cut v0.6.4** (needs your OK; ships #211, #215, #217), then `make daemon-install` + re-toggle Full Disk Access. Optionally re-run `recover.sh` on archive `2026-12-07T003325Z-440485` with the installed build so History shows the recovered text. #210 waits for a second human reviewer.
 
 ## Do not do these without a human
 
