@@ -76,7 +76,7 @@ struct RecoveryDetailView: View {
         if result.ok {
           didCompact = true
           let mb = Double(result.bytesReclaimed) / 1_000_000
-          compactStatus = String(format: "Compacted — reclaimed %.1f MB", mb)
+          compactStatus = String(format: "Compacted — reclaimed up to %.1f MB", mb)
         } else {
           compactStatus = "Compact failed: \(result.errorMessage ?? "unknown error")"
         }

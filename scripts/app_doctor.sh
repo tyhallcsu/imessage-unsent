@@ -249,7 +249,7 @@ fi
 
 # --- Archive storage (allocated size; du counts blocks, not logical bytes) ---
 # APFS clones of chat.db share blocks with the live database, so this can
-# still overstate the space deleting archives would free.
+# still overstate the space deleting archives would free; compare df before/after.
 storage_fix="Open History and use Compact all, or lower archive_retention."
 if [[ -d "$ARCHIVES_DIR" ]]; then
   archives_kb="$(du -sk "$ARCHIVES_DIR" 2>/dev/null | awk '{print $1}')"

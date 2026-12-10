@@ -50,10 +50,17 @@ once per archive. Removing those six archives frees only the blocks that were
 unique to them, which can be far less than the displayed total (about 1 GB in
 one measured case). Treat the number as an upper bound.
 
-To see what is actually reclaimable, compare free space before and after:
+Archives are made with `clonefile(2)`, so a fresh archive shares its blocks
+with the live `chat.db` and costs almost nothing. Blocks only become unique to
+an archive as Messages.app rewrites pages in the live database, so an archive
+gets more expensive the longer it sits. `du` (and the History "Disk" number)
+reports each archive's logical size and cannot see this sharing; in one
+measurement `du` showed 8.6 GB while deleting the archives freed 2.56 GB.
+
+To see what is actually reclaimed, compare free space before and after:
 
 ```bash
-df -h /
+df -k / | awk 'NR==2 {print $4 " KB available"}'   # run before and after
 ```
 
 ## The failed-archive policy
@@ -161,9 +168,11 @@ Restart the daemon after hand edits.
 
 ## Troubleshooting: "my disk filled up"
 
-1. Check the size actually used:
+1. Check the logical size of the archives:
    `du -sh ~/Library/Application\ Support/imessage-unsent/archives`
-   (APFS clones can make this overstate; see above).
+   This is **logical size** and overstates what deleting them frees (APFS
+   clones share blocks; see above). Measure the real effect with `df -h /`
+   before and after.
 2. Count archives: `ls ~/Library/Application\ Support/imessage-unsent/archives | wc -l`.
    Many archives with near-identical timestamps point to the retry bug in old
    daemon builds.
