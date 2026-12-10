@@ -281,6 +281,12 @@ public struct ArchivePipeline {
   /// compacted archive counts for its few KB, and a `chat.db` clone counts in
   /// full even while it still shares blocks with the live database, so the cap
   /// errs towards freeing more, never less.
+  ///
+  /// `protecting` is left out of the byte total: it is pruned before the caller
+  /// compacts or slims it, so its full `chat.db` clone is about to shrink. Counting
+  /// it would make one large clone delete every older archive, including compacted
+  /// ones that hold the only copy of recovered text, without ever meeting the cap.
+  /// It is counted from the next run on, once it is just another archive.
   public func pruneArchives(protecting: URL? = nil) throws {
     guard fileManager.fileExists(atPath: archivesDir.path) else {
       return
@@ -327,7 +333,7 @@ public struct ArchivePipeline {
     }
 
     if maxArchiveBytes > 0 {
-      var sizes = archiveURLs.map(allocatedSizeProbe)
+      var sizes = archiveURLs.map { $0.lastPathComponent == protectingName ? 0 : allocatedSizeProbe($0) }
       var total = sizes.reduce(0, +)
       // Oldest first; protected archives stay and keep counting towards `total`.
       var index = archiveURLs.count - 1
