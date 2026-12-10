@@ -37,6 +37,35 @@ public final class ConfigFileStore: ConfigFileStoring {
     )
     let text = Self.serialize(config)
     try text.write(to: configURL, atomically: true, encoding: .utf8)
+    // The file carries the webhook signing secret in plaintext; owner-only,
+    // and re-applied on every save because atomic writes replace the inode.
+    try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+  }
+
+  /// Strips a trailing comment — only a `#` OUTSIDE a quoted string starts a
+  /// comment. Splitting on the first raw `#` truncated quoted values
+  /// ("abc#def" parsed back as `"abc`), corrupting saved signing secrets and
+  /// URLs and breaking the parse(serialize(c)) == c contract (#144).
+  private static func stripComment(_ line: Substring) -> String {
+    var inQuotes = false
+    var escaped = false
+    for (index, character) in zip(line.indices, line) {
+      if escaped {
+        escaped = false
+        continue
+      }
+      switch character {
+      case "\\" where inQuotes:
+        escaped = true
+      case "\"":
+        inQuotes.toggle()
+      case "#" where !inQuotes:
+        return String(line[..<index])
+      default:
+        break
+      }
+    }
+    return String(line)
   }
 
   /// Public for tests; mirrors the daemon's `ConfigStore.parse` shape.
@@ -45,7 +74,7 @@ public final class ConfigFileStore: ConfigFileStoring {
     var section = ""
 
     for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-      let uncommented = rawLine.split(separator: "#", maxSplits: 1).first.map(String.init) ?? ""
+      let uncommented = stripComment(rawLine)
       let line = uncommented.trimmingCharacters(in: .whitespaces)
       guard !line.isEmpty else { continue }
 
@@ -71,6 +100,18 @@ public final class ConfigFileStore: ConfigFileStoring {
         case "archive_retention":
           if let intValue = Int(parseString(value)) {
             config.archiveRetention = intValue
+          }
+        case "monitoring_grace_seconds":
+          if let intValue = Int(parseString(value)), intValue >= 0 {
+            config.monitoringGraceSeconds = intValue
+          }
+        case "keep_failed_snapshots":
+          if let bool = parseBool(value) { config.keepFailedSnapshots = bool }
+        case "auto_compact_recovered":
+          if let bool = parseBool(value) { config.autoCompactRecovered = bool }
+        case "min_free_disk_gb":
+          if let intValue = Int(parseString(value)), intValue >= 0 {
+            config.minFreeDiskGB = min(intValue, 1_000_000)
           }
         default:
           continue
@@ -113,6 +154,10 @@ public final class ConfigFileStore: ConfigFileStoring {
     lines.append("log_level = \(quote(config.logLevel))")
     lines.append("data_dir = \(quote(config.dataDir))")
     lines.append("archive_retention = \(config.archiveRetention)")
+    lines.append("monitoring_grace_seconds = \(config.monitoringGraceSeconds)")
+    lines.append("keep_failed_snapshots = \(config.keepFailedSnapshots)")
+    lines.append("auto_compact_recovered = \(config.autoCompactRecovered)")
+    lines.append("min_free_disk_gb = \(config.minFreeDiskGB)")
     lines.append("")
     lines.append("[notifications]")
     lines.append("show = \(config.notifications.show)")

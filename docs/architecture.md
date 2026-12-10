@@ -20,12 +20,12 @@ flowchart LR
     subgraph Project["imessage-unsent"]
         CLI["scripts/recover.sh<br/>(one-shot CLI)"]
         Daemon["imu-watcher<br/>(LaunchAgent)"]
-        GUI["IMUMenuBar.app<br/>(menu bar UI)"]
+        GUI["iMessage Unsent.app<br/>(menu bar UI)"]
     end
 
     subgraph Storage["~/Library/Application Support/imessage-unsent/"]
         Archives[("archives/<br/>YYYY-MM-DDTHHMMSSZ-rowid/<br/>├── manifest.json<br/>├── recovery.json<br/>└── chat.db* snapshot")]
-        Sock[("daemon.sock<br/>(read-only control socket)")]
+        Sock[("daemon.sock<br/>(control socket: status read-only;<br/>archive delete/compact)")]
         Cfg[("~/.config/imessage-unsent/<br/>config.toml")]
     end
 
@@ -40,11 +40,11 @@ flowchart LR
 
     Daemon -->|writes| Archives
     Daemon -->|exposes| Sock
-    Daemon -->|posts| Notify
+    GUI -->|posts| Notify
     Daemon -->|HMAC-signed POST| Webhook
     Daemon -->|reads| Cfg
 
-    GUI -->|status / recent / delete| Sock
+    GUI -->|status / recent / delete / compact| Sock
     GUI -->|reads manifest+recovery| Archives
     GUI -->|writes config| Cfg
     GUI -->|read-only lookup| Contacts
@@ -55,7 +55,7 @@ flowchart LR
 
 Key invariants the diagram encodes:
 - **`chat.db` is read-only to every component.** The CLI, daemon, and GUI all open it `read-only` (the daemon never even opens it write-mode at the file-handle level — see [`FSWatcher.swift`](../daemon/Sources/IMUCore/FSWatcher.swift)). This is enforced by [`60-guardrail-no-chatdb-writes.bats`](../tests/bats/60-guardrail-no-chatdb-writes.bats), which sha256s the live database before and after a recovery run.
-- **The control socket is read-only by default.** [`ControlServer.swift`](../daemon/Sources/IMUCore/ControlServer.swift) only allows `ping`, `status`, `recent`, and `delete` (the last one only removes the daemon's own archive directories — never `chat.db`). All other ops return `{"ok": false, "error": {"code": "read_only"}}`.
+- **The control socket never writes to `chat.db`.** [`ControlServer.swift`](../daemon/Sources/IMUCore/ControlServer.swift) allows `ping`, `status`, `recent` (read-only), plus `delete` and `compact` — the latter two mutate only the daemon's own archive directories (delete removes an archive; compact drops the bulky `chat.db` snapshot family from an archive, and refuses one that recovered no text unless the request carries `"force": true`), validated against an anchored archive-id regex so they cannot traverse out. All other ops return `{"ok": false, "error": {"code": "read_only"}}`.
 - **The GUI never talks directly to `chat.db`.** It reads archive contents from disk (the daemon already wrote them) and uses the control socket for live state. This keeps the GUI usable without Full Disk Access.
 
 ## 2. Detection data flow (one retraction → one archive)
@@ -72,14 +72,14 @@ flowchart TD
     F -- no --> Z[Update last_seen, exit]
     F -- yes --> G[ArchivePipeline.swift<br/>create archives/&lt;timestamp&gt;-&lt;rowid&gt;/]
     G --> H[Snapshot chat.db family<br/>cp -p with mtime preserved]
-    H --> I[Write manifest.json<br/>handle, rowid, guid, snap_files]
+    H --> I[Write manifest.json<br/>handle, rowid, guid, snap_files, read_receipt]
     I --> J[Spawn scripts/recover.sh<br/>against the snapshot, --json output]
     J --> K{recover.sh exit code}
     K -- 0, text recovered --> L[Write recovery.json<br/>with text_b64 of original message]
     K -- non-zero --> M[Write recovery.json<br/>with error string]
     L --> N[Update manifest.json:<br/>recovery.recovered=true]
     M --> O[Update manifest.json:<br/>recovery.recovered=false]
-    N --> P[RecoveryNotifier.swift<br/>UNUserNotificationCenter banner]
+    N --> P[GUI RecoveryWatcher<br/>UNUserNotificationCenter banner<br/>daemon never posts natively]
     O --> P
     P --> Q[RecoveryNotifier.swift<br/>HMAC-signed webhook POST<br/>retried 3x with backoff]
     Q --> R[ControlServer recent op<br/>now returns this entry to GUI]
@@ -136,7 +136,7 @@ sequenceDiagram
     AP->>AP: write recovery.json + update manifest.json
     AP->>N: notifyRecovery(handle, text)
     par Notification + Webhook
-        N->>N: UNUserNotificationCenter banner (T+30.6s)
+        N->>N: GUI RecoveryWatcher posts the banner (≤5s poll; daemon never posts)
     and
         N->>N: HMAC-signed POST to webhook (if configured)
     end
@@ -148,8 +148,8 @@ sequenceDiagram
 ```
 
 What this tells you to watch for:
-- **The WAL is racing checkpoint.** Every second between T+30.0s and the snapshot at T+30.05s is a second SQLite has to checkpoint the WAL and erase the original text. This is why [`FSWatcher`](../daemon/Sources/IMUCore/FSWatcher.swift) is push-driven (FSEvents) and not poll-driven, and why the [`testWatcherToDetectorLatencyIsUnderFiveHundredMilliseconds`](../daemon/Tests/IMUCoreTests/RetractionDetectorTests.swift) assertion exists.
-- **Notifications and webhook fan out in parallel** so a slow webhook never blocks the user-facing banner.
+- **The WAL is racing checkpoint.** Every second between T+30.0s and the snapshot at T+30.05s is a second SQLite has to checkpoint the WAL and erase the original text. This is why [`FSWatcher`](../daemon/Sources/IMUCore/FSWatcher.swift) is primarily push-driven (FSEvents) **with a mandatory 1 Hz polling fallback** (issue #59 / PR #60) — FSEvents drops many `chat.db-wal` writes under `~/Library/Messages`, so the poll timer catches what it misses. Do not remove the poll fallback. The [`testWatcherToDetectorLatencyIsUnderFiveHundredMilliseconds`](../daemon/Tests/IMUCoreTests/RetractionDetectorTests.swift) assertion guards the latency budget.
+- **The webhook is daemon-side; native banners are GUI-side** (the daemon is a non-bundled CLI and never touches `UNUserNotificationCenter` — #65/#87/#94). A slow webhook never blocks the banner because different processes own them.
 - **The GUI does not push** — it polls the control socket every 2 s ([`MenuBarModel.swift`](../gui/Sources/IMUMenuBarCore/Stores/MenuBarModel.swift)). Worst-case freshness is ~2 s after the daemon writes the manifest.
 
 ## Where to go next

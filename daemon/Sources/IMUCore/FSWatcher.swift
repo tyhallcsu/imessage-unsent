@@ -21,19 +21,32 @@ public final class FSWatcher {
   private let walURL: URL
   private let watchRoot: URL
   private let coalesceInterval: TimeInterval
+  private let pollInterval: TimeInterval
+  private let enableFSEvents: Bool
   private let handler: ChangeHandler
   private let queue: DispatchQueue
   private var stream: FSEventStreamRef?
   private var pendingCallback: DispatchWorkItem?
+  private var pollTimer: DispatchSourceTimer?
+  // `.absent` sentinel = never reported. Set to the current signature on
+  // start() so the first poll cycle does not spuriously fire on the file's
+  // pre-existing state. Comparing the full signature (size + nanosecond mtime +
+  // inode), not just size, is what lets the poll fallback catch same-size
+  // in-place WAL rewrites in SQLite's post-checkpoint steady state (#111).
+  private var lastReportedSignature: WALChangeSignature = .absent
 
   public init(
     walURL: URL = defaultMessagesWalURL(),
     coalesceInterval: TimeInterval = 0.25,
+    pollInterval: TimeInterval = 1.0,
+    enableFSEvents: Bool = true,
     handler: @escaping ChangeHandler
   ) {
     self.walURL = walURL.standardizedFileURL
     self.watchRoot = walURL.deletingLastPathComponent().standardizedFileURL
     self.coalesceInterval = coalesceInterval
+    self.pollInterval = pollInterval
+    self.enableFSEvents = enableFSEvents
     self.handler = handler
     self.queue = DispatchQueue(label: "com.imu.watcher.fsevents")
   }
@@ -44,7 +57,7 @@ public final class FSWatcher {
 
   public func start() throws {
     try queue.sync {
-      guard stream == nil else {
+      guard stream == nil, pollTimer == nil else {
         return
       }
 
@@ -52,41 +65,59 @@ public final class FSWatcher {
         throw FSWatcherError.parentDirectoryMissing(watchRoot.path)
       }
 
-      let eventLatency = min(coalesceInterval, 0.05)
-      var context = FSEventStreamContext(
-        version: 0,
-        info: Unmanaged.passUnretained(self).toOpaque(),
-        retain: nil,
-        release: nil,
-        copyDescription: nil
-      )
-      let pathsToWatch = [watchRoot.path] as CFArray
-      let flags = FSEventStreamCreateFlags(
-        kFSEventStreamCreateFlagFileEvents |
-          kFSEventStreamCreateFlagUseCFTypes |
-          kFSEventStreamCreateFlagNoDefer
-      )
+      if enableFSEvents {
+        let eventLatency = min(coalesceInterval, 0.05)
+        var context = FSEventStreamContext(
+          version: 0,
+          info: Unmanaged.passUnretained(self).toOpaque(),
+          retain: nil,
+          release: nil,
+          copyDescription: nil
+        )
+        let pathsToWatch = [watchRoot.path] as CFArray
+        let flags = FSEventStreamCreateFlags(
+          kFSEventStreamCreateFlagFileEvents |
+            kFSEventStreamCreateFlagUseCFTypes |
+            kFSEventStreamCreateFlagNoDefer
+        )
 
-      guard let newStream = FSEventStreamCreate(
-        kCFAllocatorDefault,
-        Self.handleEvents,
-        &context,
-        pathsToWatch,
-        FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-        eventLatency,
-        flags
-      ) else {
-        throw FSWatcherError.streamCreationFailed(walURL.path)
+        guard let newStream = FSEventStreamCreate(
+          kCFAllocatorDefault,
+          Self.handleEvents,
+          &context,
+          pathsToWatch,
+          FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+          eventLatency,
+          flags
+        ) else {
+          throw FSWatcherError.streamCreationFailed(walURL.path)
+        }
+
+        FSEventStreamSetDispatchQueue(newStream, queue)
+        guard FSEventStreamStart(newStream) else {
+          FSEventStreamInvalidate(newStream)
+          FSEventStreamRelease(newStream)
+          throw FSWatcherError.streamCreationFailed(walURL.path)
+        }
+
+        stream = newStream
       }
 
-      FSEventStreamSetDispatchQueue(newStream, queue)
-      guard FSEventStreamStart(newStream) else {
-        FSEventStreamInvalidate(newStream)
-        FSEventStreamRelease(newStream)
-        throw FSWatcherError.streamCreationFailed(walURL.path)
-      }
+      lastReportedSignature = WALChangeSignature.read(at: walURL)
 
-      stream = newStream
+      if pollInterval > 0 {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(
+          deadline: .now() + pollInterval,
+          repeating: pollInterval,
+          leeway: .milliseconds(100)
+        )
+        timer.setEventHandler { [weak self] in
+          self?.pollWAL()
+        }
+        timer.resume()
+        pollTimer = timer
+      }
     }
   }
 
@@ -95,14 +126,15 @@ public final class FSWatcher {
       pendingCallback?.cancel()
       pendingCallback = nil
 
-      guard let activeStream = stream else {
-        return
-      }
+      pollTimer?.cancel()
+      pollTimer = nil
 
-      FSEventStreamStop(activeStream)
-      FSEventStreamInvalidate(activeStream)
-      FSEventStreamRelease(activeStream)
-      stream = nil
+      if let activeStream = stream {
+        FSEventStreamStop(activeStream)
+        FSEventStreamInvalidate(activeStream)
+        FSEventStreamRelease(activeStream)
+        stream = nil
+      }
     }
   }
 
@@ -140,6 +172,19 @@ public final class FSWatcher {
     scheduleCoalescedCallback()
   }
 
+  /// Called by the polling timer on `queue`. Detects WAL changes that FSEvents
+  /// may have missed (a known macOS quirk for high-frequency writes inside
+  /// TCC-protected directories like `~/Library/Messages`, issue #59). Compares
+  /// the full change signature — not just size — so a same-size in-place frame
+  /// overwrite in SQLite's post-checkpoint steady state is still caught (#111).
+  private func pollWAL() {
+    let currentSignature = WALChangeSignature.read(at: walURL)
+    guard currentSignature != lastReportedSignature else {
+      return
+    }
+    scheduleCoalescedCallback()
+  }
+
   private func scheduleCoalescedCallback() {
     guard pendingCallback == nil else {
       return
@@ -151,7 +196,9 @@ public final class FSWatcher {
       }
 
       pendingCallback = nil
-      handler(Self.fileSize(at: walURL))
+      let signature = WALChangeSignature.read(at: walURL)
+      lastReportedSignature = signature
+      handler(signature.byteSize)
     }
 
     pendingCallback = callback

@@ -40,6 +40,8 @@ public struct FileSystemRecoveryDetailLoader: RecoveryDetailLoading {
     var recovered = manifest.recovery?.recovered ?? false
     var recoveredText: String?
     var recoveryError = manifest.recovery?.error
+    var failureCategory: RecoveryFailureCategory? = manifest.recovery?.failureCategory
+      .flatMap { RecoveryFailureCategory(rawValue: $0) ?? .unknown }
 
     let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
     if let recoveryData = try? Data(contentsOf: recoveryURL),
@@ -54,12 +56,28 @@ public struct FileSystemRecoveryDetailLoader: RecoveryDetailLoading {
       if let payloadError = payload.error, !payloadError.isEmpty {
         recoveryError = payloadError
       }
+      if let raw = payload.recovered?.failureCategory {
+        failureCategory = RecoveryFailureCategory(rawValue: raw) ?? .unknown
+      }
+    }
+
+    if recovered {
+      failureCategory = nil
     }
 
     let snapshotFiles = manifest.snapFiles?
       .filter { $0.value.present }
       .keys
       .sorted() ?? []
+
+    let readReceipt = manifest.readReceipt.map {
+      RecoveryReadReceipt(
+        readState: ReadReceiptState(rawValue: $0.readState ?? "") ?? .none,
+        deliveredState: ReadReceiptState(rawValue: $0.deliveredState ?? "") ?? .none,
+        readBeforeRetraction: $0.readBeforeRetraction,
+        readToRetractSeconds: $0.readToRetractSeconds
+      )
+    }
 
     return RecoveryDetail(
       id: archiveDir.lastPathComponent,
@@ -72,7 +90,9 @@ public struct FileSystemRecoveryDetailLoader: RecoveryDetailLoading {
       recoveredText: recoveredText,
       recoveryError: recoveryError,
       archivePath: archiveDir.path,
-      snapshotFiles: snapshotFiles
+      snapshotFiles: snapshotFiles,
+      failureCategory: failureCategory,
+      readReceipt: readReceipt
     )
   }
 }
@@ -84,6 +104,7 @@ private struct ManifestDTO: Decodable {
   let handle: String
   let editedAt: Int64?
   let snapFiles: [String: SnapFileDTO]?
+  let readReceipt: ReadReceiptDTO?
   let recovery: ManifestRecoveryDTO?
 
   enum CodingKeys: String, CodingKey {
@@ -93,7 +114,25 @@ private struct ManifestDTO: Decodable {
     case handle
     case editedAt = "edited_at"
     case snapFiles = "snap_files"
+    case readReceipt = "read_receipt"
     case recovery
+  }
+}
+
+/// Every field optional: archives predating the daemon's receipt support have
+/// no `read_receipt` block at all, and a partially-written one must degrade to
+/// "unknown" rather than fail the whole manifest decode.
+private struct ReadReceiptDTO: Decodable {
+  let readState: String?
+  let deliveredState: String?
+  let readBeforeRetraction: Bool?
+  let readToRetractSeconds: Double?
+
+  enum CodingKeys: String, CodingKey {
+    case readState = "read_state"
+    case deliveredState = "delivered_state"
+    case readBeforeRetraction = "read_before_retraction"
+    case readToRetractSeconds = "read_to_retract_seconds"
   }
 }
 
@@ -104,6 +143,13 @@ private struct SnapFileDTO: Decodable {
 private struct ManifestRecoveryDTO: Decodable {
   let recovered: Bool?
   let error: String?
+  let failureCategory: String?
+
+  enum CodingKeys: String, CodingKey {
+    case recovered
+    case error
+    case failureCategory = "failure_category"
+  }
 }
 
 private struct RecoveryFileDTO: Decodable {
@@ -113,8 +159,10 @@ private struct RecoveryFileDTO: Decodable {
 
 private struct RecoveredFileDTO: Decodable {
   let textB64: String?
+  let failureCategory: String?
 
   enum CodingKeys: String, CodingKey {
     case textB64 = "text_b64"
+    case failureCategory = "failure_category"
   }
 }

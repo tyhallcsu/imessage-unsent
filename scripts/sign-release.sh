@@ -2,7 +2,7 @@
 # Sign and notarize release artifacts (daemon binary + GUI .app).
 #
 # Usage: scripts/sign-release.sh <gui-app-path> <daemon-binary-path>
-#   <gui-app-path>          path to IMUMenuBar.app
+#   <gui-app-path>          path to "iMessage Unsent.app"
 #   <daemon-binary-path>    path to imu-watcher binary
 #
 # Required env vars (when signing):
@@ -57,8 +57,26 @@ missing_signing=()
 [[ -z "${APPLE_TEAM_ID:-}" ]]                    && missing_signing+=("APPLE_TEAM_ID")
 
 if [[ ${#missing_signing[@]} -gt 0 ]]; then
-  log "Skipping codesign + notarize: missing env vars (${missing_signing[*]})."
-  log "Artifacts will be UNSIGNED. See docs/code-signing.md to provision."
+  log "No Developer ID env vars (${missing_signing[*]}); ad-hoc signing instead."
+  log "Ad-hoc signing produces a stable code identity so macOS registers the app for"
+  log "Notifications/Contacts/etc., but does NOT pass Gatekeeper without manual approval."
+  log "See docs/code-signing.md for the Developer ID flow that produces notarized builds."
+  # The .app bundle: --force overwrites the linker-signed signature; binding the
+  # Info.plist into the seal is what fixes the notification-prompt issue (#94)
+  # where unbound Info.plist caused requestAuthorization to silently no-op.
+  # `|| log` lets the script continue past synthetic test fixtures (empty Mach-O,
+  # placeholder files) without aborting the release pipeline; real bundles
+  # produced by build-release.sh always sign cleanly.
+  if [[ -f "$APP_PATH/Contents/MacOS/IMUMenuBar" ]]; then
+    codesign --force --sign - --timestamp=none "$APP_PATH/Contents/MacOS/IMUMenuBar" 2>&1 \
+      || log "WARN: failed to ad-hoc sign GUI binary (likely a non-Mach-O test fixture)"
+  fi
+  codesign --force --sign - --timestamp=none "$APP_PATH" 2>&1 \
+    || log "WARN: failed to ad-hoc sign GUI bundle (likely a synthetic fixture)"
+  # The daemon binary is a CLI Mach-O; ad-hoc sign for the same reason.
+  codesign --force --sign - --timestamp=none "$DAEMON_BIN" 2>&1 \
+    || log "WARN: failed to ad-hoc sign daemon (likely a non-Mach-O test fixture)"
+  log "Ad-hoc sign step complete."
   exit 0
 fi
 
@@ -72,14 +90,19 @@ if [[ ! -f "$ENTITLEMENTS" ]]; then
 fi
 
 # Import the cert into a temporary keychain so we don't pollute the runner's
-# default keychain, and so the keychain disappears at end-of-job.
-KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/imu-release.keychain-db"
+# default keychain, and so the keychain disappears at end-of-job. The staging
+# dir is a fresh 0700 mktemp -d (#151 / R-2): the old fixed /tmp paths let
+# another local user pre-create/read the .p12 during a documented local
+# signing run — same class as the F-M1 recover.sh hardening.
+umask 077
+SIGN_TMP_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/imu-sign.XXXXXX")"
+KEYCHAIN_PATH="$SIGN_TMP_DIR/imu-release.keychain-db"
 KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
-CERT_PATH="${RUNNER_TEMP:-/tmp}/imu-release-cert.p12"
+CERT_PATH="$SIGN_TMP_DIR/imu-release-cert.p12"
 
 cleanup() {
   security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
-  rm -f "$CERT_PATH"
+  rm -rf "$SIGN_TMP_DIR"
 }
 trap cleanup EXIT
 
@@ -100,8 +123,8 @@ codesign --force --sign "$APPLE_DEVELOPER_ID_NAME" \
 
 log "Signing GUI app bundle $APP_PATH"
 # Sign nested binaries first (deepest first), then the bundle itself. The
-# IMUMenuBar.app today only nests its own MacOS executable, but if Resources/
-# ever picks up Helper Tools we'd want to enumerate them here.
+# .app today only nests its own MacOS executable, but if Resources/ ever
+# picks up Helper Tools we'd want to enumerate them here.
 codesign --force --sign "$APPLE_DEVELOPER_ID_NAME" \
   --options=runtime --timestamp \
   --entitlements "$ENTITLEMENTS" \
@@ -128,7 +151,7 @@ NOTARIZE_DIR="${RUNNER_TEMP:-/tmp}/imu-notarize"
 mkdir -p "$NOTARIZE_DIR"
 
 log "Zipping GUI .app for notarization submission"
-APP_ZIP="$NOTARIZE_DIR/IMUMenuBar-notarize.zip"
+APP_ZIP="$NOTARIZE_DIR/iMessage-Unsent-notarize.zip"
 ( cd "$(dirname "$APP_PATH")" && /usr/bin/ditto -c -k --keepParent "$(basename "$APP_PATH")" "$APP_ZIP" )
 
 log "Submitting GUI to notarytool (--wait)"

@@ -64,6 +64,12 @@ public struct RecoveryNotificationBuilder {
   }
 
   private func failureReason(manifest: [String: Any], recovery: [String: Any]) -> String {
+    if let category = failureCategory(manifest: manifest, recovery: recovery) {
+      if let hint = category.actionableHint {
+        return "\(category.displayMessage) \(hint)"
+      }
+      return category.displayMessage
+    }
     if let error = recovery["error"] as? String, !error.isEmpty {
       return error
     }
@@ -74,7 +80,25 @@ public struct RecoveryNotificationBuilder {
     {
       return error
     }
-    return "Recovery did not find text; the WAL may already be checkpointed or the handle may be unknown."
+    return RecoveryFailureCategory.unknown.displayMessage
+  }
+
+  private func failureCategory(manifest: [String: Any], recovery: [String: Any]) -> RecoveryFailureCategory? {
+    if
+      let recovered = recovery["recovered"] as? [String: Any],
+      let raw = recovered["failure_category"] as? String,
+      let category = RecoveryFailureCategory(rawValue: raw)
+    {
+      return category
+    }
+    if
+      let recoveryManifest = manifest["recovery"] as? [String: Any],
+      let raw = recoveryManifest["failure_category"] as? String,
+      let category = RecoveryFailureCategory(rawValue: raw)
+    {
+      return category
+    }
+    return nil
   }
 
   private func archiveTargetURL(_ archiveDir: URL) -> URL {
@@ -109,13 +133,41 @@ public protocol NativeNotificationPosting {
   func post(_ notification: RecoveryNotification)
 }
 
-public final class UserNotificationPoster: NativeNotificationPosting {
+// Reads the current notification authorization status. Injected so tests
+// can exercise the unauthorized-skip path without touching UN APIs (which
+// raise NSException from non-bundled CLI processes).
+public protocol NotificationAuthorizationProbing {
+  func getAuthorizationStatus(completion: @escaping (UNAuthorizationStatus) -> Void)
+}
+
+public final class SystemNotificationAuthorizationProbe: NotificationAuthorizationProbing {
   public init() {}
 
+  public func getAuthorizationStatus(completion: @escaping (UNAuthorizationStatus) -> Void) {
+    guard Bundle.main.bundleIdentifier != nil else {
+      completion(.notDetermined)
+      return
+    }
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      completion(settings.authorizationStatus)
+    }
+  }
+}
+
+public final class UserNotificationPoster: NativeNotificationPosting {
+  private let authorizationProbe: NotificationAuthorizationProbing
+
+  public init(authorizationProbe: NotificationAuthorizationProbing = SystemNotificationAuthorizationProbe()) {
+    self.authorizationProbe = authorizationProbe
+  }
+
   public func post(_ notification: RecoveryNotification) {
-    let center = UNUserNotificationCenter.current()
-    center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-      guard granted else {
+    // UNUserNotificationCenter.requestAuthorization raises an uncaught
+    // NSInternalInconsistencyException from non-bundled CLI binaries (the
+    // daemon is one), which crashes the process. Query notificationSettings
+    // first — that's a safe read — and post only when already authorized.
+    authorizationProbe.getAuthorizationStatus { status in
+      guard status == .authorized || status == .provisional else {
         return
       }
 
@@ -132,7 +184,7 @@ public final class UserNotificationPoster: NativeNotificationPosting {
         content: content,
         trigger: nil
       )
-      center.add(request)
+      UNUserNotificationCenter.current().add(request)
     }
   }
 }
@@ -224,11 +276,36 @@ public final class RecoveryNotifier {
       nativePoster.post(notification)
     }
     if let webhookURL = URL(string: config.webhook), !config.webhook.isEmpty {
+      guard Self.isAllowedWebhookURL(webhookURL) else {
+        // Recovered message text (reversible base64) rides the body — it
+        // must not leave the machine over cleartext (#144 / F-L3). HMAC
+        // signing authenticates but does not encrypt.
+        fputs(
+          "imu-watcher: webhook skipped — scheme "
+            + "'\(webhookURL.scheme ?? "none")' not allowed; use https:// "
+            + "(http:// permitted for localhost only)\n",
+          stderr
+        )
+        return
+      }
       webhookDelivery.deliver(
         body: notification.recoveryJSON,
         webhookURL: webhookURL,
         signingSecret: config.webhookSigningSecret
       )
+    }
+  }
+
+  /// https always; cleartext http only for loopback development targets.
+  static func isAllowedWebhookURL(_ url: URL) -> Bool {
+    switch url.scheme?.lowercased() {
+    case "https":
+      return true
+    case "http":
+      let host = url.host?.lowercased() ?? ""
+      return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    default:
+      return false
     }
   }
 }

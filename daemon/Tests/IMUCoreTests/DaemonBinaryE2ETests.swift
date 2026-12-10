@@ -37,7 +37,19 @@ final class DaemonBinaryE2ETests: XCTestCase {
     // Disable native macOS notifications — UNUserNotificationCenter throws
     // without an app bundle, which a CLI test process doesn't have.
     let configURL = fakeHome.appendingPathComponent(".config/imessage-unsent/config.toml", isDirectory: false)
-    try "[notifications]\nshow = false\n".write(to: configURL, atomically: true, encoding: .utf8)
+    // monitoring_grace_seconds = 4000000000 restores the pre-#160 "scan all history"
+    // behaviour. The fixture's retraction is dated 2026-04-04, so with the
+    // default 5-minute window this end-to-end run would correctly skip it.
+    // It doubles as the regression test for the opt-in backfill escape hatch
+    // actually being wired through config.
+    // NOTE: monitoring_grace_seconds is a TOP-LEVEL key, so it must precede the
+    // [notifications] header — inside the section the parser routes it to the
+    // notification handler and silently drops it.
+    // auto_compact_recovered = false keeps the recovered archive whole, so the
+    // wal-history/ assertion below can still see the copied buffer; it also
+    // proves the key reaches the real binary through config.
+    try "monitoring_grace_seconds = 4000000000\nauto_compact_recovered = false\n[notifications]\nshow = false\n"
+      .write(to: configURL, atomically: true, encoding: .utf8)
 
     try buildFixture(into: fakeHome.appendingPathComponent("Library/Messages", isDirectory: true))
   }
@@ -57,7 +69,7 @@ final class DaemonBinaryE2ETests: XCTestCase {
     fakeHome = nil
   }
 
-  func testDaemonExposesControlSocketAndArchivesRetractionAfterWalChange() throws {
+  func testDaemonArchivesAPreExistingRetractionViaTheStartupPass() throws {
     let binary = Self.packageRoot().appendingPathComponent(".build/debug/imu-watcher")
     try XCTSkipUnless(
       FileManager.default.fileExists(atPath: binary.path),
@@ -86,18 +98,22 @@ final class DaemonBinaryE2ETests: XCTestCase {
       fakeHome.appendingPathComponent("Library/Application Support/imessage-unsent").path
     )
 
+    // The startup pass must snapshot before detecting — the rolling buffer is
+    // preserved input for a later or manual recovery (and the prerequisite for #169) when the live WAL no longer holds the pre-retract page.
+    let walHistoryDir = fakeHome.appendingPathComponent(
+      "Library/Application Support/imessage-unsent/wal-history", isDirectory: true
+    )
+
     // Archives dir is empty until the daemon detects something.
     let archivesDir = fakeHome.appendingPathComponent(
       "Library/Application Support/imessage-unsent/archives",
       isDirectory: true
     )
 
-    // Trigger a WAL change so FSWatcher fires. The fixture already contains a
-    // retracted message (rowid 200) — first detect-after-start finds it. Use
-    // `touch` so FSEvents fires without rewriting the WAL frames that hold the
-    // pre-retraction text (any sqlite3 INSERT would close-checkpoint and lose
-    // them).
-    try touchWAL(at: fakeHome.appendingPathComponent("Library/Messages/chat.db-wal", isDirectory: false))
+    // Deliberately do NOT touch the WAL. FSWatcher records the file's signature on
+    // start() so the poll fallback cannot fire on pre-existing state, which means
+    // the startup detection pass (#160) is the ONLY path that can produce an
+    // archive here. Touching the WAL would race the two and prove neither.
 
     // Poll recent until the recovery lands and the daemon has written the
     // post-recovery manifest. Using the socket as the wait condition avoids
@@ -120,6 +136,25 @@ final class DaemonBinaryE2ETests: XCTestCase {
     XCTAssertEqual(entry["rowid"] as? Int, 200)
     XCTAssertEqual(entry["recovered"] as? Bool, true)
     XCTAssertEqual(entry["text"] as? String, "Recovered fixture message: hello WAL data!")
+
+    // The startup pass snapshots before it detects, and the buffer is copied into
+    // the archive. Assert against the ARCHIVE's copy, not the global buffer —
+    // checking the buffer alone would still pass if the copy regressed.
+    //
+    // This does NOT prove recovery used it: #169 shows the copy lands after
+    // recover.sh has already run, so the recovery above succeeded from the live
+    // WAL clone. What this guards is that the frames are captured and preserved,
+    // which is the precondition for #169's fix.
+    let archiveDir = archivesDir.appendingPathComponent(
+      try XCTUnwrap(archiveDirs.first), isDirectory: true
+    )
+    let archivedHistory = (try? FileManager.default.contentsOfDirectory(
+      atPath: archiveDir.appendingPathComponent("wal-history", isDirectory: true).path
+    )) ?? []
+    XCTAssertTrue(
+      archivedHistory.contains { $0.hasSuffix(".db-wal") },
+      "the archive's wal-history/ must hold the startup snapshot: found \(archivedHistory), log=\n\(captureLog())"
+    )
   }
 
   // MARK: - Helpers
@@ -129,6 +164,9 @@ final class DaemonBinaryE2ETests: XCTestCase {
     process.executableURL = binary
     var env = ProcessInfo.processInfo.environment
     env["HOME"] = fakeHome.path
+    // stdout is a file here, not a TTY: opt in so captureLog() still has the
+    // daemon's lines for failure diagnostics.
+    env[DaemonLog.stdoutEnvKey] = "1"
     process.environment = env
     // CWD = repo root so the daemon's `defaultRecoverScriptURL` finds
     // ./scripts/recover.sh on its first lookup.
@@ -251,5 +289,105 @@ final class DaemonBinaryE2ETests: XCTestCase {
 
   private static func repoRoot() -> URL {
     packageRoot().deletingLastPathComponent()
+  }
+}
+
+// MARK: - CLI argv + single-instance guard (#141)
+
+extension DaemonBinaryE2ETests {
+  private var builtBinary: URL {
+    Self.packageRoot().appendingPathComponent(".build/debug/imu-watcher")
+  }
+
+  private var e2eSocketPath: URL {
+    fakeHome.appendingPathComponent(
+      "Library/Application Support/imessage-unsent/daemon.sock",
+      isDirectory: false
+    )
+  }
+
+  /// Runs the binary with `arguments` under the fake $HOME, bounded by a
+  /// watchdog so a regression back to "argv starts the daemon" fails the
+  /// test instead of hanging it.
+  private func runBinary(arguments: [String], timeout: TimeInterval) throws -> (status: Int32, stdout: String, stderr: String) {
+    let process = Process()
+    process.executableURL = builtBinary
+    process.arguments = arguments
+    var env = ProcessInfo.processInfo.environment
+    env["HOME"] = fakeHome.path
+    process.environment = env
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = errPipe
+    try process.run()
+
+    let deadline = Date().addingTimeInterval(timeout)
+    while process.isRunning && Date() < deadline {
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    if process.isRunning {
+      kill(process.processIdentifier, SIGKILL)
+      process.waitUntilExit()
+      XCTFail("imu-watcher \(arguments.joined(separator: " ")) did not exit within \(timeout)s — argv fell through to daemon.run()?")
+    }
+    let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return (process.terminationStatus, stdout, stderr)
+  }
+
+  func testVersionFlagPrintsVersionAndDoesNotStartADaemon() throws {
+    try XCTSkipUnless(
+      FileManager.default.fileExists(atPath: builtBinary.path),
+      "imu-watcher must be built first (run: swift build --package-path daemon)"
+    )
+
+    let result = try runBinary(arguments: ["--version"], timeout: 10)
+
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines), imuDaemonVersion)
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: e2eSocketPath.path),
+      "--version must not create a control socket"
+    )
+  }
+
+  func testUnknownArgumentExitsWithUsageAndDoesNotStartADaemon() throws {
+    try XCTSkipUnless(
+      FileManager.default.fileExists(atPath: builtBinary.path),
+      "imu-watcher must be built first (run: swift build --package-path daemon)"
+    )
+
+    let result = try runBinary(arguments: ["--bogus"], timeout: 10)
+
+    XCTAssertEqual(result.status, 2)
+    XCTAssertTrue(result.stderr.contains("unknown argument"), "stderr was: \(result.stderr)")
+    XCTAssertTrue(result.stderr.contains("usage:"), "stderr was: \(result.stderr)")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: e2eSocketPath.path))
+  }
+
+  func testSecondInstanceRefusesToStartWhileFirstHoldsTheLock() throws {
+    try XCTSkipUnless(
+      FileManager.default.fileExists(atPath: builtBinary.path),
+      "imu-watcher must be built first (run: swift build --package-path daemon)"
+    )
+
+    try launchDaemon(binary: builtBinary)
+    try waitFor("daemon socket", deadline: 10) {
+      FileManager.default.fileExists(atPath: self.e2eSocketPath.path)
+    }
+
+    let second = try runBinary(arguments: [], timeout: 10)
+
+    XCTAssertEqual(second.status, 1, "second instance must refuse to start; stderr: \(second.stderr)")
+    XCTAssertTrue(
+      second.stderr.contains("another imu-watcher instance"),
+      "stderr was: \(second.stderr)"
+    )
+
+    // The first instance is untouched: socket file still present and answering.
+    XCTAssertTrue(FileManager.default.fileExists(atPath: e2eSocketPath.path))
+    let ping = try sendRequest(#"{"op":"ping"}"#, to: e2eSocketPath)
+    XCTAssertEqual(ping["ok"] as? Bool, true)
   }
 }

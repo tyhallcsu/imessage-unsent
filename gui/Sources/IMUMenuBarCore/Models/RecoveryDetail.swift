@@ -12,6 +12,11 @@ public struct RecoveryDetail: Equatable {
   public let recoveryError: String?
   public let archivePath: String
   public let snapshotFiles: [String]
+  public let failureCategory: RecoveryFailureCategory?
+  /// `nil` for archives written before the daemon recorded receipt state, and
+  /// for databases without the receipt columns. Render as "unknown" — a
+  /// missing field is not a negative.
+  public let readReceipt: RecoveryReadReceipt?
 
   public init(
     id: String,
@@ -24,7 +29,9 @@ public struct RecoveryDetail: Equatable {
     recoveredText: String?,
     recoveryError: String?,
     archivePath: String,
-    snapshotFiles: [String]
+    snapshotFiles: [String],
+    failureCategory: RecoveryFailureCategory? = nil,
+    readReceipt: RecoveryReadReceipt? = nil
   ) {
     self.id = id
     self.handle = handle
@@ -37,5 +44,7 @@ public struct RecoveryDetail: Equatable {
     self.recoveryError = recoveryError
     self.archivePath = archivePath
     self.snapshotFiles = snapshotFiles
+    self.failureCategory = failureCategory
+    self.readReceipt = readReceipt
   }
 }

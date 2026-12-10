@@ -1,0 +1,112 @@
+# HANDOFF — imessage-unsent
+
+Crash-safe state-of-record. If a session died mid-flight, start here, then **re-verify
+everything** — this file is a lead, not a fact.
+
+- **Last updated:** 2026-12-09
+- **Verified position:** `main` @ `501772c` (v0.6.3 version bump), clean, 0 open PRs
+- **Status:** archive-bloat fix verified end to end on a real install; v0.6.3 tag next
+- **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
+  [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
+
+## Status 2026-12-09 — verified end to end, v0.6.3
+
+**Verified on the user's machine (2026-12-09):**
+- Full Disk Access re-granted; clean daemon restart at 17:11:41Z with 0 permission errors; wal-history capturing.
+- Menu-bar app replaced with a build of `1bd1680` (`0.6.3-dev.1bd1680`); the v0.5.0 app was moved to the session scratchpad, not deleted.
+- Real unsend test: rowid 441588 arrived 03:01:29Z, detected 03:01:58Z, recovery finished 03:02:00Z, `recovered=true`, exactly **1** archive. The archive still held a 1.1 GB `chat.db` clone (only failed archives were slimmed); compacted by hand over the socket (1,137,410,787 bytes logical; recovered text kept in recovery.json/report.txt).
+- #174 (log redaction) and #127 (actionlint) were already closed; the live log has 0 cleartext handles since the 03:57 install.
+
+**Merged 2026-12-09:** #206 stop mirroring every log line into the unrotated `watcher.err.log` (`d2f77e1`), #207 auto-compact archives after a successful recovery, setting `auto_compact_recovered` (`bca6f41`), #208 daemon version 0.6.3 (`501772c`). Combined daemon suite on main: 227 tests, 0 failures.
+
+**Repo hygiene:** deleted local `reconcile/20261205-uncommitted` (junk fixture churn; PR #196 closed; recoverable at `refs/pull/196/head`). Archived 5 merged remote branches as `archive/2026-12-09/*` tags, then deleted them. `fix/imu-a-daemon`, `fix/imu-b-gui-compact`, `fix/imu-f-recover-diag`, `fix/imu-g-wal-extract` were removed outside this session; their tips remain at `refs/pull/{200,201,203,204}/head`.
+
+**Gotcha:** comparing `date/1e9+978307200 > strftime('%s', …)` in sqlite compares an integer to TEXT and is always false. CAST the strftime result to INTEGER.
+
+**Next:** tag `v0.6.3` once main CI is green, publish the draft release, then `make daemon-install` + reinstall the app from the release and re-toggle Full Disk Access. Free disk was 9.7 GB on 2026-12-09, below the 15 GB worker threshold.
+
+## Status 2026-12-08 — failed-unsend archive bloat
+
+**Trigger:** History showed 6 "text not recoverable" rows totalling 6.76 GB; the Mac had 835 MB free.
+
+**Verified on the user's machine:**
+- Only 2 real unsends (rowids 440485, 440862), each archived 3× one second apart.
+- Each archive held a full 1.11 GB `chat.db` clone. recover.sh exited 0 with `wal_checkpointed`, but the detector retried it as a failure (`defaultMaxAttempts = 3`). Each retry created a new timestamped archive dir.
+- "Compact all" couldn't help: the socket `compact` op has no `force`, and the compactor refuses archives with no text.
+- The installed `imu-watcher` was built Jul 20, older than v0.6.2.
+- Done by hand (user-approved): deleted `chat.db` + `chat.db-shm` from the 6 archives. The archives dir went from 6.3 GB to 63 MB, but only ~1 GB was freed, because the copies were APFS clones. Manifests, recovery.json, reports, WAL and wal-history were kept.
+
+**In flight (cli-subagents lanes, branches `fix/imu-*`):**
+| Lane | Scope | Account |
+|---|---|---|
+| imu-a-daemon | no retry on clean diagnosis, one dir per event, auto-slim failed archives, low-disk guard, retention 100→25 (#189) | tyler2 |
+| imu-b-gui-compact | socket `force`, Compact all for failed archives, reason text, group duplicate retries | xinfantry |
+| imu-c-gui-size | allocated-size Disk stat (#190), App Doctor storage/daemon-version/free-disk checks | xinfantry |
+| imu-d-docs | `docs/disk-usage.md` | tyler2 |
+| imu-e-wal-investigate | read-only: why wal-history missed both events | xinfantry |
+
+**Recovery re-run (2026-12-08, current main recover.sh on scratch copies):**
+- Event 440485: GUID appears in the 17:32:40 snapshot only inside GUID index pages; the message table row (with text) is in no snapshot. Not recoverable from captured data.
+- Event 440862: WAL row frame holds `U+FFFC U+FFFC` — two attachments, no text. recover.sh reported `unknown`; should be `attachment_only` (item 27).
+- Side effect to avoid: running recover.sh with an empty `--work` dir quits Messages.app to snapshot. It was reopened immediately.
+- Merged: #198 docs/disk-usage.md (`14f47e7`).
+
+**Merged 2026-12-08:** #200 daemon fix (`2b91305`), #199 disk usage + App Doctor (`f6f174b`). #201 replaced by #202 (cherry-pick onto main, no force-push), merged `2cf3f72`. Wave 2 merged: #203 recover.sh diagnosis (`ae6211d`), #204 WAL extractor attributedBody + exact-length (`f0c8069`, review found and fixed thread-reply and tapback false positives). #202 x #203 broke the GUI build on main (non-exhaustive switch); fixed by #205 (`9a0a2c0`).
+**Reinstalled daemon from `f0c8069` at 03:57** — Full Disk Access must be re-toggled again. Menu-bar app in /Applications is still v0.5.0 (Jul 20) and lacks #199/#202.
+**Open follow-up:** item 29 — why the 17:32 message's table row was absent from the snapshot taken 1 s after arrival.
+**Installed:** `make daemon-install` from `f6f174b`. imu-watcher 0.6.2, built 02:39. Full Disk Access re-toggled; 09:43 UTC restart shows no authorization errors and a fresh wal-history snapshot.
+
+**After merge:** run `make daemon-install`, re-toggle Full Disk Access for `imu-watcher`, then unsend a test message and expect exactly 1 small archive. Dashboard source: `docs/dashboard/index.html`. Machine-readable state: `progress.json`.
+
+## Status 2026-12-03
+
+Refresh; the 2026-08-04 state below is kept as written and is partly stale. Source: README, git log and `gh` lists on `origin/main`.
+
+**Since 2026-08-04:**
+- Daemon releases after v0.5.0: `imuDaemonVersion` bumped to 0.6.0 (#178), 0.6.1 (#181) and 0.6.2 (#183). Included: contact names resolved from the address book (#180), contact names made unloggable by type (#182), handle redaction and a size-bounded log (#176), log permission tightening (#177), a single "recovered readable text" predicate (#173), the WAL rolling-buffer fix (#171), and no full-history excavation on first run (#170).
+- Signing docs and fixes: paid-requirement and local signing notes (#184), entitlements plist made parseable by codesign (#186).
+- #168 (actionlint + zizmor workflow gates) is merged, so the "Current next action" below (M1, #127) is done. Inferred: pick the next item from `docs/PROGRESS.md`.
+- Minor: #187 ruff PATH note, #188 gitignore `artifacts/evidence.log`, #194 (2026-11-03) chapter headers and reading paths in README.
+
+**Open PRs:** none.
+
+**Open issues (9):** #192 WhatsApp "Delete for everyone" WAL research; #190 `du` overstates reclaimable space for clonefile'd archives; #189 archive pruning is count-only (no byte/age cap); #88 phase 4 restore-mode research and ethics gate; #26 roadmap; #25 per-archive encryption; #22 legal and ethics statement; #16 experimental Restore mode; #15 safe writes to live `chat.db`.
+
+**Still applies:** the "Do not do these without a human" list below (ethics-review-required items #22, #16, #15, #88).
+
+**Next steps (inferred):** #189 archive pruning cap is a concrete daemon fix; #25 encryption and #192 research are the larger features.
+
+---
+
+## Resume in one command
+
+```bash
+/project-completion-loop resume
+```
+
+It rebuilds the live dashboard from git, GitHub, the test runners, and the installed
+daemon. No prior transcript needed.
+
+## Restart the dashboard
+
+```bash
+node scripts/progress-server.mjs    # prints its URL; last run http://127.0.0.1:8766/
+```
+
+`artifacts/progress/progress.json` and `events.jsonl` are gitignored runtime state. If
+they are missing, the viewer falls back to `progress.seed.json` and badges itself
+"seed / template" — that is the signal to run `resume`.
+
+## Current next action
+
+**Tag `v0.6.3`** on `501772c` after main CI passes, then reinstall daemon + app from the release and re-toggle Full Disk Access. (#127 actionlint is already done.)
+
+## Do not do these without a human
+
+1. Merge anything labelled `ethics-review-required` (#22, #16, #15, #88) — needs a second
+   human reviewer.
+2. Unflag Restore mode (#16) — needs a consent-flow UI decision; breaks the Notify-only
+   invariant in `SECURITY.md`.
+3. Cut or publish a release tag.
+4. Write to `~/Library/Messages/chat.db`. The shipped behavior is read-only, enforced by
+   `tests/bats/60-guardrail-no-chatdb-writes.bats`.

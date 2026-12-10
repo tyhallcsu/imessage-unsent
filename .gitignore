@@ -28,6 +28,9 @@ wal-candidates.json
 exporter-hits.txt
 chat-search.tsv
 candidates.tsv
+read-receipts.json
+read-receipts.txt
+edit-history.json
 export/
 
 # Editor / IDE
@@ -56,3 +59,10 @@ node_modules/
 # SwiftPM / local build output
 .build/
 dist/
+artifacts/progress/progress.json
+artifacts/progress/events.jsonl
+artifacts/progress/.server.json
+artifacts/progress/.progress.lock
+
+# Session audit exhaust from the post-bash evidence hook (local only, never work)
+artifacts/evidence.log

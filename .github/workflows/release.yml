@@ -5,106 +5,223 @@ on:
     tags:
       - "v*.*.*"
       - "v*.*.*-*"
+  # Manual trigger for testing the workflow plumbing without cutting a real
+  # tag. Pass the tag name explicitly; the workflow refuses anything that
+  # is not present on `main` so a stray manual run cannot draft a release
+  # off an unreviewed branch.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re-)build (e.g. v0.1.0-rc1)"
+        required: true
+        type: string
 
+# Least privilege at the workflow level: `prepare` and `build-macos` only read the
+# repo. Only `publish` creates the draft release, so only it gets `contents: write`
+# (zizmor excessive-permissions). `read` rather than `{}` — checkout needs it.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build, test, and publish release artifacts
-    runs-on: macos-latest
+  # Cheap, portable steps run on ubuntu so macOS minutes (10x billable on
+  # private repos) are spent only on the irreducible build + sign + notarize.
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      prerelease: ${{ steps.verify.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0   # full history for release notes generation
+          persist-credentials: false
+          fetch-depth: 0
 
-      - name: Verify tag format
+      - name: Verify tag format and ancestry
+        id: verify
+        env:
+          # Pass the dispatch input through the environment, never interpolated
+          # into the shell, so a crafted tag value cannot inject commands before
+          # the semver guard below runs (#115 / F-M8).
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          tag="${GITHUB_REF#refs/tags/}"
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
-            echo "::error::Tag $tag is not semver (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease)"; exit 1
-          fi
-          echo "TAG=$tag" >> "$GITHUB_ENV"
-          if [[ "$tag" == *-* ]]; then
-            echo "PRERELEASE=true" >> "$GITHUB_ENV"
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
           else
-            echo "PRERELEASE=false" >> "$GITHUB_ENV"
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Tag $tag is not semver (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease)"
+            exit 1
+          fi
+          # Tags must point at a commit that's already on main, since the
+          # release workflow no longer re-runs the swift test gate; CI on
+          # main is the gate.
+          if ! git merge-base --is-ancestor "$tag" origin/main; then
+            echo "::error::Tag $tag does not point at a commit on origin/main."
+            echo "::error::Merge the change to main first, then push the tag."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$tag" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Cache daemon .build
-        uses: actions/cache@v4
-        with:
-          path: daemon/.build
-          key: swift-daemon-release-${{ runner.os }}-${{ hashFiles('daemon/Package.swift', 'daemon/Sources/**/*.swift') }}
-          restore-keys: |
-            swift-daemon-release-${{ runner.os }}-
+      # Re-build an OLD tag must ship THAT tag's notes + source, not whatever is
+      # currently on main. The checkout above lands on the triggering ref (main
+      # for a manual dispatch); check out the verified tag so every step below
+      # operates on the tag's tree (#115 / F-M9). build-macos already does this.
+      - name: Check out the verified tag
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+        run: git checkout --quiet --force "refs/tags/$TAG"
 
-      - name: Cache gui .build
-        uses: actions/cache@v4
-        with:
-          path: gui/.build
-          key: swift-gui-release-${{ runner.os }}-${{ hashFiles('gui/Package.swift', 'gui/Sources/**/*.swift') }}
-          restore-keys: |
-            swift-gui-release-${{ runner.os }}-
-
-      - name: Run swift tests (gate the release)
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
         run: |
-          swift test --package-path daemon
-          swift test --package-path gui
+          mkdir -p staging
+          bash scripts/release-notes.sh "$TAG" \
+            | sed "s/VERSION/$TAG/g" \
+            > staging/release-notes.md
+          echo "--- release notes preview ---"
+          cat staging/release-notes.md
+
+      - name: Build source tarball
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+        run: |
+          # Tarball excludes build artifacts and other generated paths.
+          # `staging/` is excluded so the tarball does not contain itself.
+          tar --exclude='.git' --exclude='dist' --exclude='imessage-recovery' \
+              --exclude='**/.build' --exclude='staging' \
+              -czf "staging/imessage-unsent-${TAG}-source.tar.gz" .
+          ( cd staging && shasum -a 256 "imessage-unsent-${TAG}-source.tar.gz" \
+              > "imessage-unsent-${TAG}-source.tar.gz.sha256" )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: staging/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Only step that genuinely needs macOS: Swift toolchain (AppKit/SwiftUI),
+  # codesign, and notarytool. Swift tests are intentionally NOT re-run here;
+  # CI on main has already gated them and `prepare` enforces tag-on-main.
+  build-macos:
+    name: Build macOS artifacts (sign + notarize)
+    runs-on: macos-latest
+    needs: prepare
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      # Guard against daemon/Sources/IMUCore/Version.swift drifting from the
+      # release tag — it's hand-maintained and shipped stale through 0.2.0/rc1
+      # once already (#115 / F-M6). Compares base semver so a `-rc` tag still
+      # matches the base version pinned in source.
+      - name: Verify daemon version matches the tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          daemon_version="$(sed -n 's/^public let imuDaemonVersion = "\(.*\)"$/\1/p' daemon/Sources/IMUCore/Version.swift)"
+          release_base="${TAG#v}"; release_base="${release_base%%-*}"
+          daemon_base="${daemon_version%%-*}"
+          if [[ "$daemon_base" != "$release_base" ]]; then
+            echo "::error::imuDaemonVersion ($daemon_version) does not match release $TAG."
+            echo "::error::Update daemon/Sources/IMUCore/Version.swift to $release_base before tagging."
+            exit 1
+          fi
+          echo "daemon version $daemon_version matches release $TAG"
+
+      # No .build cache on the release path (zizmor cache-poisoning). Neither Swift
+      # package has external dependencies, so the cache only held this repo's own
+      # compiled objects — and `restore-keys` fell back to ANY prior release cache,
+      # letting objects built from a different commit be linked into a signed,
+      # notarized artifact. A release build is a clean build. CI keeps its caches.
 
       - name: Build + sign + notarize release artifacts
         env:
           # Signing secrets (optional). When all four are present,
           # scripts/sign-release.sh signs both the daemon binary and the
           # GUI .app with the Developer ID Application cert and Hardened
-          # Runtime. When any are missing, signing is skipped with a
-          # clear log and unsigned artifacts are produced — forks can
-          # still cut testable builds without provisioning Apple secrets.
+          # Runtime. When any are missing, signing is skipped with a clear
+          # log and unsigned artifacts are produced — forks can still cut
+          # testable builds without provisioning Apple secrets.
           APPLE_DEVELOPER_ID_CERT_BASE64:   ${{ secrets.APPLE_DEVELOPER_ID_CERT_BASE64 }}
           APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           APPLE_DEVELOPER_ID_NAME:          ${{ secrets.APPLE_DEVELOPER_ID_NAME }}
           APPLE_TEAM_ID:                    ${{ secrets.APPLE_TEAM_ID }}
-          # Notarization secrets (also optional). When present alongside
-          # the signing secrets, the GUI is submitted to notarytool with
-          # --wait and the ticket is stapled. Daemon binaries cannot be
-          # stapled (Mach-O), so the daemon is signed but not notarized.
           APPLE_NOTARIZE_USER:     ${{ secrets.APPLE_NOTARIZE_USER }}
           APPLE_NOTARIZE_PASSWORD: ${{ secrets.APPLE_NOTARIZE_PASSWORD }}
+          # See the note in `publish` — validated in `prepare`, routed through
+          # env anyway so no expression expands into a shell body.
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           bash scripts/build-release.sh "$TAG" dist
 
-      - name: Generate release notes
-        run: |
-          bash scripts/release-notes.sh "$TAG" \
-            | sed "s/VERSION/${TAG}/g" \
-            > release-notes.md
-          echo "--- release notes preview ---"
-          cat release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Build source tarball (preserved for downstream packagers)
-        run: |
-          tar --exclude='.git' --exclude='dist' --exclude='imessage-recovery' \
-              --exclude='**/.build' \
-              -czf "dist/imessage-unsent-${TAG}-source.tar.gz" .
-          ( cd dist && shasum -a 256 "imessage-unsent-${TAG}-source.tar.gz" \
-              > "imessage-unsent-${TAG}-source.tar.gz.sha256" )
+  # Final assembly + draft release publish runs on ubuntu — `gh` CLI is
+  # preinstalled on every GitHub-hosted runner, so cutting the draft does
+  # not require macOS.
+  publish:
+    name: Publish draft GitHub release
+    runs-on: ubuntu-latest
+    needs: [prepare, build-macos]
+    # The only job that writes: it cuts the draft release.
+    permissions:
+      contents: write
+    steps:
+      - name: Download release metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: staging/
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Defense in depth (zizmor template-injection). `prepare` already
+          # regex-validates the tag as semver and proves it is an ancestor of
+          # main (#115 / F-M8), so these values are not attacker-shaped — but
+          # routing them through env keeps the guarantee local instead of
+          # depending on a validation two jobs away.
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
+          tag="$TAG"
           prerelease_flag=""
           if [[ "$PRERELEASE" == "true" ]]; then
             prerelease_flag="--prerelease"
           fi
           # shellcheck disable=SC2086
-          gh release create "$TAG" \
-            --title "$TAG" \
-            --notes-file release-notes.md \
+          gh release create "$tag" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "$tag" \
+            --notes-file "staging/release-notes.md" \
             --draft \
             $prerelease_flag \
+            "staging/imessage-unsent-${tag}-source.tar.gz" \
+            "staging/imessage-unsent-${tag}-source.tar.gz.sha256" \
             dist/*.tar.gz \
             dist/*.tar.gz.sha256 \
             dist/*.zip \
             dist/*.zip.sha256
-          echo "::notice::Draft release $TAG created. Review and publish from the GitHub Releases UI."
+          echo "::notice::Draft release $tag created. Review and publish from the GitHub Releases UI."

@@ -16,6 +16,8 @@
 #   ./recover.sh --all-handles --since 24h --json
 #   ./recover.sh --handles-file handles.txt --since 7d --json
 #   ./recover.sh --handles-file handles.txt --dry-run
+#   ./recover.sh --handle '+1...' --work DIR --wal-only --guid GUID --json
+#       # no chat.db: scan DIR/chat.db-wal + DIR/wal-history only (daemon low-disk mode)
 #
 # Prerequisites:
 #   - Full Disk Access granted to your terminal (System Settings → Privacy & Security → Full Disk Access)
@@ -31,6 +33,20 @@
 #   This script reflects that reality.
 
 set -uo pipefail   # NOT -e: each vector runs independently and may fail without aborting
+
+# The work dir holds a full chat.db snapshot and recovered plaintext. Default to
+# owner-only perms for everything we create (dirs 0700, files 0600) so nothing
+# private lands in a world-readable location (#112 / F-M1).
+umask 077
+
+# Removes the auto-created private work dir on exit. A user-supplied --work is
+# never touched — it's theirs to keep.
+imu_cleanup_workdir() {
+  if [[ "${WORK_AUTOCREATED:-0}" == "1" && -n "${WORK:-}" && -d "${WORK:-}" ]]; then
+    rm -rf "$WORK"
+  fi
+  return 0
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIB_DIR="$SCRIPT_DIR/lib"
@@ -51,7 +67,8 @@ HANDLE=""
 HANDLES_FILE=""
 ALL_HANDLES=0
 ROWID=""
-WORK="/tmp/imessage-recovery"
+WORK=""            # empty => create a private per-run dir under $TMPDIR
+WORK_AUTOCREATED=0
 LIVE="$HOME/Library/Messages"
 JSON_MODE=0
 SINCE="24h"
@@ -59,6 +76,9 @@ DRY_RUN=0
 INCLUDE_IPHONE_BACKUP=0
 IPHONE_BACKUP_PATH=""
 IPHONE_BACKUP_CONFIG="$HOME/.config/imessage-unsent/iphone-backup-paths.txt"
+FAILURE_CATEGORY=""
+WAL_ONLY=0
+GUID_ARG=""
 
 usage() {
   sed -n '2,30p' "$0"
@@ -75,6 +95,8 @@ while [[ $# -gt 0 ]]; do
     --json)   JSON_MODE=1; shift ;;
     --since)  SINCE="$2";  shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --wal-only) WAL_ONLY=1; shift ;;
+    --guid)   GUID_ARG="$2"; shift 2 ;;
     --include-iphone-backup)
       INCLUDE_IPHONE_BACKUP=1
       if [[ $# -gt 1 && "${2:-}" != --* ]]; then
@@ -110,6 +132,11 @@ fi
 
 if [[ "$BATCH_MODE" == "0" && -n "$ROWID" && ! "$ROWID" =~ ^[0-9]+$ ]]; then
   echo "ERROR: --rowid must be numeric" >&2
+  exit 1
+fi
+
+if [[ "$WAL_ONLY" == "1" && ( "$BATCH_MODE" == "1" || -z "$GUID_ARG" || -z "$WORK" ) ]]; then
+  echo "ERROR: --wal-only needs --handle, --guid and --work" >&2
   exit 1
 fi
 
@@ -161,7 +188,21 @@ PY
   exit 0
 fi
 
-mkdir -p "$WORK"
+# When the user didn't pass --work, create an unpredictable private dir under
+# $TMPDIR (per-user + 0700 on macOS; mktemp forces 0700 even under /tmp) and
+# remove it on exit. A user-supplied --work is hardened to 0700 but never
+# auto-deleted — it's theirs to keep (#112 / F-M1).
+if [[ -z "$WORK" ]]; then
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/imessage-recovery.XXXXXX")" || {
+    echo "error: could not create a private work directory" >&2
+    exit 1
+  }
+  WORK_AUTOCREATED=1
+  trap 'imu_cleanup_workdir' EXIT
+else
+  mkdir -p "$WORK"
+  chmod 700 "$WORK" 2>/dev/null || true
+fi
 LOG="$WORK/report.txt"
 SNAP="$WORK/chat.db"
 MSI="$WORK/msi.bin"
@@ -187,26 +228,14 @@ json_report() {
     --msi "$MSI" \
     --ab "$AB" \
     --wal-json "$WAL_JSON" \
-    --iphone-json "$IPHONE_BACKUP_JSON"
+    --iphone-json "$IPHONE_BACKUP_JSON" \
+    --wal-history-scanned "${WAL_HISTORY_SCANNED:-0}" \
+    --failure-category "${FAILURE_CATEGORY:-}"
 }
 
 batch_first_wal_result() {
   local wal_json="${1:?usage: batch_first_wal_result <wal_json>}"
-  python3 - "$wal_json" <<'PY'
-import json
-import sys
-
-try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    data = []
-
-if data:
-    first = data[0]
-    print(f"{first.get('offset', '')}\t{first.get('length', '')}\t{first.get('text_b64', '')}")
-else:
-    print("\t\t")
-PY
+  python3 "$LIB_DIR/recovery_selection.py" --wal-json "$wal_json" --format tsv
 }
 
 batch_state_recent() {
@@ -252,7 +281,7 @@ run_batch_mode() {
   : > "$results_path"
 
   if [[ "$ALL_HANDLES" == "1" ]]; then
-    imu_candidate_handles "$SNAP" "$since_ns" > "$handles_path"
+    imu_candidate_handles "$SNAP_DB" "$since_ns" > "$handles_path"
   else
     awk 'NF && $1 !~ /^#/ {print $0}' "$HANDLES_FILE" > "$handles_path"
   fi
@@ -269,7 +298,7 @@ run_batch_mode() {
   now=$(date +%s)
   while IFS= read -r handle; do
     [[ -n "$handle" ]] || continue
-    candidate_lines=$(imu_batch_candidates_for_handle "$SNAP" "$since_ns" "$handle")
+    candidate_lines=$(imu_batch_candidates_for_handle "$SNAP_DB" "$since_ns" "$handle")
 
     if [[ -z "$candidate_lines" ]]; then
       log "  $handle: no retracted inbound messages in window"
@@ -333,6 +362,38 @@ log "live dir:  $LIVE"
 log "work dir:  $WORK"
 hr
 
+# ─── WAL-only mode ─── no chat.db snapshot (daemon low-disk guard) ────────
+# The daemon skips the chat.db clone when the disk is nearly full. Without this
+# branch Step 0 would then quit Messages.app and take a full, non-clone copy of
+# the live database — the very cost being avoided. The daemon already knows the
+# GUID, which is all the WAL byte scan needs.
+if [[ "$WAL_ONLY" == "1" ]]; then
+  GUID="$GUID_ARG"
+  log "[wal-only] no chat.db snapshot; scanning WAL bytes for GUID $GUID"
+  if [[ -s "$WORK/chat.db-wal" ]]; then
+    imu_extract_from_wal_json "$WORK/chat.db-wal" "$GUID" > "$WAL_JSON"
+  else
+    log "  live WAL copy empty or missing"
+    printf '[]\n' > "$WAL_JSON"
+  fi
+  WAL_HISTORY_SCANNED=$(imu_count_wal_history "$WORK/wal-history")
+  if [[ -d "$WORK/wal-history" ]]; then
+    log "  wal-history scan: $WAL_HISTORY_SCANNED snapshot(s)"
+    python3 "$LIB_DIR/wal_merge_candidates.py" \
+      --guid "$GUID" \
+      --live "$WORK/chat.db-wal" \
+      --history-dir "$WORK/wal-history" \
+      > "$WAL_JSON"
+  fi
+  # FAILURE_CATEGORY stays empty: json_report derives wal_checkpointed,
+  # wal_buffer_miss, attachment_only or unknown from the candidates and
+  # WAL_HISTORY_SCANNED.
+  if [[ "$JSON_MODE" == "1" ]]; then
+    json_report
+  fi
+  exit 0
+fi
+
 # ─── Step 0 ─── Freeze state ───────────────────────────────────────────────
 if [[ -f "$SNAP" ]]; then
   log "[0] Using existing chat.db snapshot in work dir..."
@@ -367,6 +428,12 @@ if [[ ! -f "$SNAP" ]]; then
   log "  ABORT: $SNAP missing — does the terminal have Full Disk Access?"
   exit 1
 fi
+# A work dir holding only chat.db (no -wal) can't be opened read-only as-is:
+# SQLite would need to create the WAL-mode sidecars. See imu_sqlite_db_arg.
+SNAP_DB=$(imu_sqlite_db_arg "$SNAP")
+if [[ "$SNAP_DB" != "$SNAP" ]]; then
+  log "  no chat.db-wal beside the snapshot; opening it immutable"
+fi
 hr
 
 if [[ "$BATCH_MODE" == "1" ]]; then
@@ -376,10 +443,11 @@ fi
 
 # ─── Step 1 ─── Locate chat by handle (NOT display_name; that's NULL for 1:1) ─
 log "[1] Resolving handle '$HANDLE' → handle.ROWID..."
-HANDLE_ROWID=$(imu_handle_rowid "$SNAP" "$HANDLE")
+HANDLE_ROWID=$(imu_handle_rowid "$SNAP_DB" "$HANDLE")
 if [[ -z "$HANDLE_ROWID" ]]; then
   log "  No handle row for '$HANDLE' — try the alternate format (E.164 vs raw, email vs phone)."
   log "  Hint: sqlite3 -readonly $SNAP \"SELECT DISTINCT id FROM handle WHERE id LIKE '%${HANDLE: -4}%';\""
+  FAILURE_CATEGORY="unknown_handle"
   if [[ "$JSON_MODE" == "1" ]]; then
     printf '[]\n' > "$WAL_JSON"
     json_report
@@ -389,7 +457,7 @@ fi
 log "  -> handle.ROWID = $HANDLE_ROWID"
 
 log "[1b] Locating 1:1 chat for that handle..."
-CHAT_ROWID=$(imu_chat_rowid "$SNAP" "$HANDLE" "$HANDLE_ROWID")
+CHAT_ROWID=$(imu_chat_rowid "$SNAP_DB" "$HANDLE" "$HANDLE_ROWID")
 if [[ -z "$CHAT_ROWID" ]]; then
   log "  No 1:1 chat found; falling back to most-recently-active chat with this handle."
 fi
@@ -397,6 +465,7 @@ log "  -> chat.ROWID = ${CHAT_ROWID:-(none)}"
 
 if [[ -z "$CHAT_ROWID" ]]; then
   log "  ABORT: no chat found for handle $HANDLE"
+  FAILURE_CATEGORY="unknown_handle"
   if [[ "$JSON_MODE" == "1" ]]; then
     printf '[]\n' > "$WAL_JSON"
     json_report
@@ -409,12 +478,12 @@ fi
 # `date_edited != 0 AND is_empty = 1`. The `date_retracted` column is unused
 # on this build despite being in the schema.
 log "[1c] Searching for inbound retracted messages (date_edited != 0 AND is_empty = 1)..."
-imu_candidate_table "$SNAP" "$CHAT_ROWID" | tee "$WORK/candidates.tsv" | sed 's/^/    /' | tee -a "$LOG" >&2
+imu_candidate_table "$SNAP_DB" "$CHAT_ROWID" | tee "$WORK/candidates.tsv" | sed 's/^/    /' | tee -a "$LOG" >&2
 
 if [[ -z "$ROWID" ]]; then
-  CANDIDATE=$(imu_find_candidate "$SNAP" "$HANDLE")
+  CANDIDATE=$(imu_find_candidate "$SNAP_DB" "$HANDLE")
 else
-  CANDIDATE=$(imu_find_candidate "$SNAP" "$HANDLE" "$ROWID")
+  CANDIDATE=$(imu_find_candidate "$SNAP_DB" "$HANDLE" "$ROWID")
 fi
 
 if [[ -n "$CANDIDATE" ]]; then
@@ -426,6 +495,7 @@ if [[ -z "$ROWID" ]]; then
   log "  No unsent inbound message found in chat $CHAT_ROWID."
   log "  If you're sure one exists, check edited messages too:"
   log "    sqlite3 -readonly $SNAP \"SELECT ROWID, date_edited, is_empty FROM message WHERE handle_id=$HANDLE_ROWID AND date_edited!=0 ORDER BY date DESC LIMIT 10;\""
+  FAILURE_CATEGORY="not_in_local_wal"
   if [[ "$JSON_MODE" == "1" ]]; then
     printf '[]\n' > "$WAL_JSON"
     json_report
@@ -434,10 +504,10 @@ if [[ -z "$ROWID" ]]; then
 fi
 
 if [[ -z "${GUID:-}" ]]; then
-  GUID=$(sqlite3 -readonly "$SNAP" "SELECT guid FROM message WHERE ROWID=$ROWID;")
+  GUID=$(sqlite3 -readonly "$SNAP_DB" "SELECT guid FROM message WHERE ROWID=$ROWID;")
 fi
 log "  -> candidate GUID: $GUID"
-IFS='|' read -r SENT_AT EDITED_AT SENT_NS EDITED_NS <<<"$(sqlite3 -readonly -separator '|' "$SNAP" "
+IFS='|' read -r SENT_AT EDITED_AT SENT_NS EDITED_NS <<<"$(sqlite3 -readonly -separator '|' "$SNAP_DB" "
   SELECT datetime(date/1000000000 + 978307200, 'unixepoch', 'localtime'),
          datetime(date_edited/1000000000 + 978307200, 'unixepoch', 'localtime'),
          date,
@@ -451,8 +521,8 @@ log "[2] Extracting BLOBs for ROWID $ROWID..."
 rm -f "$MSI" "$AB" "$MSI_XML"
 SAFE_MSI=$(imu_sql_escape "$MSI")
 SAFE_AB=$(imu_sql_escape "$AB")
-sqlite3 -readonly "$SNAP" "SELECT writefile('$SAFE_MSI', message_summary_info) FROM message WHERE ROWID=$ROWID;" >/dev/null
-sqlite3 -readonly "$SNAP" "SELECT writefile('$SAFE_AB',  attributedBody)        FROM message WHERE ROWID=$ROWID;" >/dev/null
+sqlite3 -readonly "$SNAP_DB" "SELECT writefile('$SAFE_MSI', message_summary_info) FROM message WHERE ROWID=$ROWID;" >/dev/null
+sqlite3 -readonly "$SNAP_DB" "SELECT writefile('$SAFE_AB',  attributedBody)        FROM message WHERE ROWID=$ROWID;" >/dev/null
 
 if [[ -s "$MSI" ]]; then
   log "  msi.bin: $(imu_stat_size "$MSI") bytes"
@@ -487,33 +557,81 @@ hr
 log "[4] Searching chat.db-wal for pre-retract page images..."
 WAL="$WORK/chat.db-wal"
 if [[ ! -s "$WAL" ]]; then
-  log "  WAL file empty or missing; skipping."
+  log "  WAL file empty or missing; live-WAL scan skipped."
   printf '[]\n' > "$WAL_JSON"
+  printf "No live chat.db-wal to scan (already checkpointed).\n" > "$WORK/wal-hits.txt"
+  FAILURE_CATEGORY="wal_checkpointed"
 else
   log "  WAL size: $(imu_stat_size "$WAL") bytes"
-  PGSIZE=$(sqlite3 -readonly "$SNAP" "PRAGMA page_size;")
+  PGSIZE=$(sqlite3 -readonly "$SNAP_DB" "PRAGMA page_size;")
   WAL_SIZE=$(imu_stat_size "$WAL")
   log "  page_size = $PGSIZE  approx_frames = $(( (WAL_SIZE - 32) / (24 + PGSIZE) ))"
 
   # Search WAL for the GUID; it appears in the messages page record near the original text.
   log "  searching for GUID byte string..."
   HITS=$(grep -aob "$GUID" "$WAL" | cut -d: -f1)
-  log "  GUID occurrences in WAL: $(printf '%s\n' "$HITS" | wc -l | tr -d ' ')"
+  # printf '%s\n' "" is one empty line, so wc -l said 1 on a total miss —
+  # misleading triage into thinking the WAL held the row (F-L5).
+  if [[ -n "$HITS" ]]; then
+    HIT_COUNT=$(printf '%s\n' "$HITS" | wc -l | tr -d ' ')
+  else
+    HIT_COUNT=0
+  fi
+  log "  GUID occurrences in WAL: $HIT_COUNT"
 
   WAL_RESULTS=$(imu_extract_from_wal "$WAL" "$GUID")
   imu_extract_from_wal_json "$WAL" "$GUID" > "$WAL_JSON"
   : > "$WORK/wal-hits.txt"
   if [[ -z "$WAL_RESULTS" ]]; then
-    log "  No pre-retract text found following any GUID occurrence."
-    printf "No pre-retract text found following any GUID occurrence.\n" > "$WORK/wal-hits.txt"
+    log "  No pre-retract text found in live chat.db-wal."
+    printf "No pre-retract text found in live chat.db-wal.\n" > "$WORK/wal-hits.txt"
+    FAILURE_CATEGORY="wal_checkpointed"
   else
     while IFS=$'\t' read -r off len text; do
-      text_repr=$(python3 -c 'import sys; print(repr(sys.argv[1]))' "$text")
-      line="WAL_OFFSET $off  LEN $len  TEXT: $text_repr"
+      # The extractor pre-escapes newlines/tabs, so the field is one line
+      # and safe to embed directly (F-L6).
+      line="WAL_OFFSET $off  LEN $len  TEXT: '$text'"
       log "  $line"
       printf "%s\n" "$line" >> "$WORK/wal-hits.txt"
     done <<< "$WAL_RESULTS"
   fi
+
+fi
+
+# Also scan the rolling WAL history buffer (#67). The daemon snapshots
+# chat.db-wal on every change, so older WAL frames that SQLite has since
+# checkpointed away may still survive in `wal-history/`.
+#
+# This runs REGARDLESS of whether the live WAL still has
+# content. It used to sit inside the `else` above, so it was skipped exactly
+# when the live WAL was empty — i.e. in the checkpointed case the buffer exists
+# to rescue. Combined with the copy landing after this script ran, the #67/#68
+# fallback could never fire in the daemon path at all (#169).
+WAL_HISTORY_DIR="$WORK/wal-history"
+WAL_HISTORY_SCANNED=0
+if [[ -d "$WAL_HISTORY_DIR" ]]; then
+  while IFS= read -r -d '' HIST; do
+    [[ -f "$HIST" ]] || continue
+    WAL_HISTORY_SCANNED=$((WAL_HISTORY_SCANNED + 1))
+    HIST_RESULTS=$(imu_extract_from_wal "$HIST" "$GUID" 2>/dev/null || true)
+    if [[ -n "$HIST_RESULTS" ]]; then
+      while IFS=$'\t' read -r off len text; do
+        line="WAL_HISTORY $(basename "$HIST")  OFFSET $off  LEN $len  TEXT: '$text'"
+        log "  $line"
+        printf "%s\n" "$line" >> "$WORK/wal-hits.txt"
+      done <<< "$HIST_RESULTS"
+    fi
+  done < <(find "$WAL_HISTORY_DIR" -maxdepth 1 -name '*.db-wal' -print0 2>/dev/null)
+  log "  wal-history scan: $WAL_HISTORY_SCANNED snapshot(s)"
+
+  # Merge candidates from every source into wal-candidates.json so the
+  # downstream JSON-report builder sees them all.
+  lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/lib" && pwd)"
+  python3 "$lib_dir/wal_merge_candidates.py" \
+    --guid "$GUID" \
+    --live "$WAL" \
+    --history-dir "$WAL_HISTORY_DIR" \
+    > "$WAL_JSON"
 fi
 hr
 
@@ -583,6 +701,9 @@ hr
 log "[done] Report: $LOG"
 log "Artifacts:"
 ls -la "$WORK" | sed 's/^/  /' | tee -a "$LOG" >&2
+if [[ "$WORK_AUTOCREATED" == "1" ]]; then
+  log "Note: this private work dir is removed on exit. Pass --work DIR to keep artifacts."
+fi
 
 if [[ "$JSON_MODE" == "1" ]]; then
   json_report

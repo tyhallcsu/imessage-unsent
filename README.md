@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./assets/icon.svg" alt="imessage-unsent icon" width="96">
+<img src="./assets/MacOS_AppIcon_iMessage_Unsent.png" alt="imessage-unsent app icon" width="104">
 
 # imessage-unsent
 
@@ -9,9 +9,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Verified: macOS 15 / Darwin 24.x](https://img.shields.io/badge/Verified-macOS%2015%20%2F%20Darwin%2024.x-black.svg)](#prerequisites)
 [![Stack: bash + python](https://img.shields.io/badge/Stack-bash%20%2B%20python3-yellow.svg)](#usage)
+[![Swift components](assets/badge-swift.svg)](daemon/Package.swift)
 [![Status: tactical](https://img.shields.io/badge/Status-tactical-orange.svg)](#limitations)
 
-<img src="./assets/hero.svg" alt="imessage-unsent project artwork" width="920">
+<img src="./assets/readme-banner.png" alt="imessage-unsent README banner showing the app icon and WAL recovery flow" width="960">
 
 </div>
 
@@ -30,6 +31,18 @@ But SQLite doesn't overwrite pages in place — it writes new page images to a *
 | **Permission required** | Full Disk Access for your terminal |
 | **License** | [MIT](LICENSE) |
 
+## Start here
+
+| Goal | Reading path |
+|---|---|
+| Try a one-off recovery | [Prerequisites](#prerequisites) → [Usage](#usage). Recovery is best-effort; read [what cannot be recovered](#limitations--what-this-tool-cannot-recover) first. |
+| Set up ongoing monitoring | [Daemon and menu bar app](#run-the-daemon-and-menu-bar-app) → [working-app checklist](#working-app-checklist). |
+| Understand the technique | [Sequoia schema gotcha](#macos-sequoia-24x-gotcha--read-this-first) → [recovery vectors](#the-six-recovery-vectors) → [architecture](docs/architecture.md). |
+| Inspect behavior and boundaries | [Recover vs Restore](#modes--recover-vs-restore) · [Security and scope](SECURITY.md) · [Limitations](#limitations). |
+| Contribute | [Agent conventions](AGENTS.md) · [roadmap](https://github.com/tyhallcsu/imessage-unsent/issues/26) · [release process](docs/release-process.md). |
+
+The CLI, Swift daemon, and SwiftUI menu bar app are separate components. The original examples and technical reference below remain the source for setup details; conceptual chapter artwork is not a screenshot or proof of recovery.
+
 ## Table of contents
 
 - [macOS Sequoia gotcha](#macos-sequoia-24x-gotcha--read-this-first)
@@ -37,10 +50,13 @@ But SQLite doesn't overwrite pages in place — it writes new page images to a *
 - [chat.db schema deep-dive](#chatdb-schema-deep-dive)
 - [The six recovery vectors](#the-six-recovery-vectors)
 - [Architecture diagrams](docs/architecture.md)
+- [Disk usage and failed-archive policy](docs/disk-usage.md)
 - [Recovery workflow](#recovery-workflow)
 - [Why the WAL vector works (byte-level)](#why-the-wal-vector-works-byte-level)
 - [Usage](#usage)
 - [Run the daemon and menu bar app](#run-the-daemon-and-menu-bar-app)
+- [Working-app checklist](#working-app-checklist)
+- [Release-candidate smoke](#release-candidate-smoke)
 - [Daemon control socket](#daemon-control-socket)
 - [Sanitized case study](#sanitized-case-study)
 - [Modes — Recover vs Restore](#modes--recover-vs-restore)
@@ -58,6 +74,8 @@ But SQLite doesn't overwrite pages in place — it writes new page images to a *
 > `m.date_edited != 0  AND  m.is_empty = 1`
 >
 > If your forensic tool filters on `date_retracted != 0` (the obvious-but-wrong column), it will silently miss every retraction. The schema is misleading. Empirical truth is: **unsend = "edited to empty"**.
+
+![Understand the WAL — layered database pages and a magnifying lens](assets/understand-the-wal.jpg)
 
 ## How iMessage retraction actually works
 
@@ -110,8 +128,9 @@ So the metadata tells you "a 95-character user-sent text was retracted in full" 
 | `account`               | TEXT    | Account that received the message                    |
 | `handle_id`             | INTEGER | FK → `handle.ROWID` (the *other* party for inbound)  |
 | `date`                  | INTEGER | Send time. Apple-epoch nanoseconds (since 2001-01-01 UTC) |
-| `date_read`             | INTEGER | Read receipt time, same epoch                        |
-| `date_delivered`        | INTEGER | Delivery time, same epoch                            |
+| `date_read`             | INTEGER | Read receipt time, same epoch. **`0` is common even when `is_read = 1`** — see Vector 8 |
+| `date_delivered`        | INTEGER | Delivery time, same epoch. Same flag/timestamp split as `date_read` |
+| `is_read`               | INTEGER | Read flag. Independent of `date_read`; syncs via Messages in iCloud without the timestamp |
 | `date_edited`           | INTEGER | **Non-zero on edits AND retractions** (Apple-epoch ns) |
 | `date_retracted`        | INTEGER | Schema column reserved for retractions; **unused on Darwin 24** |
 | `is_empty`              | INTEGER | `1` after retraction (also `1` for some empty system messages) |
@@ -164,11 +183,14 @@ The chat.db family is hot. Any new Messages activity rewrites the WAL; auto-chec
 
 ```bash
 osascript -e 'quit app "Messages"'
-mkdir -p /tmp/imessage-recovery
-cp ~/Library/Messages/chat.db     /tmp/imessage-recovery/
-cp ~/Library/Messages/chat.db-wal /tmp/imessage-recovery/
-cp ~/Library/Messages/chat.db-shm /tmp/imessage-recovery/
+# A snapshot of chat.db is a copy of every message — keep it owner-only.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/imessage-recovery.XXXXXX")"   # 0700, unpredictable
+cp ~/Library/Messages/chat.db     "$WORK/" && chmod 600 "$WORK/chat.db"
+cp ~/Library/Messages/chat.db-wal "$WORK/" && chmod 600 "$WORK/chat.db-wal"
+cp ~/Library/Messages/chat.db-shm "$WORK/" && chmod 600 "$WORK/chat.db-shm"
 ```
+
+(`recover.sh` does exactly this automatically — a private `mktemp` work dir it removes on exit, or a `--work DIR` you pass to keep the artifacts.)
 
 All subsequent reads target the snapshot. Do not reopen Messages.app until you've extracted what you need.
 
@@ -254,9 +276,85 @@ grep -RIn "$GUID" export/
 
 </details>
 
+### Bonus — recovering *edits* (not unsends): `scripts/edit-history.py`
+
+A separate forensic vector for the related-but-distinct case where the sender **edited** a message instead of unsending it. Edits leave the row populated (`is_empty = 0`) so `recover.sh` skips them, but every prior version is preserved on the row in `message_summary_info.ec` as a typedstream-encoded `NSAttributedString` with per-edit timestamps.
+
+```bash
+python3 scripts/edit-history.py --since 7d --json
+python3 scripts/edit-history.py --handle '+1XXXXXXXXXX' --rowid 12345
+```
+
+Unlike the unsent-recovery flow, this vector doesn't race against WAL checkpointing — the chronology lives on the row itself. See [docs/recovery-vectors.md § Vector 7](docs/recovery-vectors.md#vector-7--message_summary_info-edit-chronology-ec-chain) for the full technical reference.
+
+### Bonus — *when was this read?*: `scripts/read-receipts.py`
+
+Messages.app shows one boolean: "Read". `chat.db` stores a flag and a timestamp **independently**, and they disagree constantly — which is why "it says Read, but when?" has no answer in the UI. There are three states, not two:
+
+| State | Predicate | Meaning |
+|---|---|---|
+| `timestamped` | `date_read != 0` | The exact receipt time is on this Mac. |
+| `flagged_only` | `is_read = 1 AND date_read = 0` | Messages shows "Read" — the *time* was never written here. |
+| `none` | `is_read = 0 AND date_read = 0` | No receipt: unread, or read receipts are off. |
+
+`flagged_only` is the state the UI can't express, and it's common — on a real 412k-row `chat.db` it was **40% of read-flagged outgoing messages**. It's the signature of a status that arrived via Messages in iCloud from another device: the boolean syncs, the receipt time doesn't.
+
+```bash
+python3 scripts/read-receipts.py --rowid 412318                  # one message, in detail
+python3 scripts/read-receipts.py --handle '+1XXXXXXXXXX' --since 30d
+python3 scripts/read-receipts.py --audit --since 90d --json      # per-thread receipt health
+```
+
+Direction matters: on your own messages `date_read` is *their* receipt; on theirs it's when *you* read it. `--audit` adds send→read latency (p50/p90) and a trend inference over recent un-timestamped outgoing messages — deliberately conservative, since a thread with receipts disabled and a thread nobody opened look identical in `chat.db`. Message bodies are withheld unless you pass `--with-text`.
+
+`--handle` matches through chat membership, not just `message.handle_id`: Messages leaves that column unset on ~45% of outgoing rows, so filtering on it alone would drop most of what you're asking about.
+
+See [docs/recovery-vectors.md § Vector 8](docs/recovery-vectors.md#vector-8--read--delivery-receipt-state-is_read-vs-date_read) for the failure modes — SMS carries no receipts at all, RCS is carrier-dependent, and group chats store one `date_read` per message rather than one per participant.
+
+## Limitations — what this tool *cannot* recover
+
+Recovery is best-effort and inherently racy. SQLite WAL is a **rolling buffer**, not an audit log: once iMessage commits a write and SQLite checkpoints the WAL into `chat.db`, the original page image is gone. The recovery vectors above each work some fraction of the time, and the daemon improves the odds, but **none of them is a guarantee**.
+
+The cases this tool will reliably miss:
+
+- **Long messages and slow unsends.** The longer the gap between sending a message and unsending it, the higher the chance an intervening WAL checkpoint occurs. Composing a long message takes longer; SQLite's `wal_autocheckpoint` (default ≈ 4 MB) can fire during that window. By the time you tap "Undo Send" the original page may already be in `chat.db` — and the unsend itself overwrites it. A short "Test" message unsent in 5 seconds is the easy case; a paragraph unsent after a minute often isn't.
+- **Recovery started after iMessage restarts.** Messages composed in the previous session are not in the live WAL anymore — they're in `chat.db`, mid-unsend, with the original text already gone. External backups (Vector 6) are your only path.
+- **Empty `attributedBody` after retraction.** iMessage clears both `text` and `attributedBody` on retract. If the WAL no longer contains the pre-retract page, the attributedBody vector fails too.
+- **Group chats where another member retracts.** The retract event may not flush new attributedBody / text bytes to the WAL on your device at all if the message was already considered delivered; the row update is small.
+- **Attachments.** This tool recovers text only. Image / file unsends are out of scope.
+- **Anything that was unsent before you installed the daemon.** The daemon starts watching from **5 minutes before its first launch** and does not import history. This is deliberate: the WAL pages behind older retractions have almost always been checkpointed away, so a backfill is overwhelmingly likely to recover nothing while costing a full `chat.db` clone per event. On one real 412k-message database an unbounded first run produced **243 archives in 111 seconds**, each cloning a ~900 MB `chat.db`, and recovered **0 of 243** ([#160](https://github.com/tyhallcsu/imessage-unsent/issues/160)). Five minutes is a policy bound rather than a hard limit — the live WAL can still hold older frames — which is why the window is configurable.
+
+  The *fact* that those older retractions happened is not lost — the rows are still in `chat.db` and queryable at any time. Their text is very unlikely to still be reachable, but that is a matter of odds rather than a guarantee, which is why the window is adjustable rather than fixed. If you want a one-off backfill anyway, set `monitoring_grace_seconds` in `~/.config/imessage-unsent/config.toml` to something larger than the age of your database (it must be a top-level key, above any `[section]` header). `0` means "from this moment on"; the default is `300`.
+
+> [!IMPORTANT]
+> The setting is only consulted when the daemon starts from a **fresh state** — a first launch, or the first start after `~/.config/imessage-unsent/state.json` is removed or quarantined. Config and state are both read once at startup, so editing either under a running daemon does nothing (and the running process can rewrite `state.json` from memory afterwards). The sequence that actually works:
+>
+> ```bash
+> launchctl bootout gui/$(id -u)/com.imu.watcher
+> # edit ~/.config/imessage-unsent/config.toml  (top-level monitoring_grace_seconds)
+> rm ~/.config/imessage-unsent/state.json
+> launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.imu.watcher.plist
+> ```
+>
+> Re-reading the config on every launch is deliberate rather than on every change: silently re-scanning history because a value moved is how #160 produced 243 archives nobody asked for.
+
+The daemon maintains a **rolling snapshot buffer** at `~/Library/Application Support/imessage-unsent/wal-history/` — every change to `chat.db-wal` is copied into the buffer (capped at 30 snapshots / 5 minutes by default). The buffer is copied into each archive **before** `recover.sh` runs, and the history scan executes whether or not the live WAL still has content — both were broken until [#169](https://github.com/tyhallcsu/imessage-unsent/issues/169). This lets recovery scan WAL frames the live file no longer contains, which is the mitigation for the dominant slow-unsend failure mode. It still will not help if the daemon wasn't running, lacked Full Disk Access, or wasn't installed when the message was written.
+
+**What a failed archive keeps.** Each unsend gets one archive directory. A clean "no text" diagnosis (`wal_checkpointed`, `not_in_local_wal`, `predates_monitoring`, …) is final and is not retried. Only script errors and timeouts are retried, up to 3 times, into the same directory; a retry moves the previous attempt's `chat.db-wal` copy into the archive's `wal-history/` as `attempt-N.chat.db-wal` before re-copying the live WAL, so the earliest copy is kept and scanned. Once the outcome is final without text, the daemon deletes that archive's `chat.db` and `chat.db-shm` (manifest `compaction_state = "slimmed"`). It keeps `chat.db-wal`, `wal-history/` and the reports. Set `keep_failed_snapshots = true` to keep the full clone. **What a recovered archive keeps.** After a successful recovery the daemon compacts the archive (`compaction_state = "compacted"`): only `manifest.json`, `recovery.json`, `recovery.stderr.txt` and `report.txt` remain, so it costs tens of KB instead of a full `chat.db` clone. Set `auto_compact_recovered = false` to keep everything. When the archives volume has less than `min_free_disk_gb` free (default `5`), the `chat.db` clone is skipped and recovery scans only the WAL copies (`snapshot_skipped_reason = "low_disk"`). `archive_retention` now defaults to `25`.
+
+The buffer is implemented in [`daemon/Sources/IMUCore/WALSnapshotter.swift`](daemon/Sources/IMUCore/WALSnapshotter.swift) and merged into the recovery flow by [`scripts/lib/wal_merge_candidates.py`](scripts/lib/wal_merge_candidates.py). Full deep-dive in [`docs/recovery-vectors.md` § Vector 4 § The WAL rolling snapshot buffer](docs/recovery-vectors.md#the-wal-rolling-snapshot-buffer-issue-67), including what the buffer can and can't fix and operational notes on its disk cost.
+
+If recovery comes back empty, your fastest manual fallback is **Vector 6 → APFS local snapshots**:
+
+```bash
+tmutil listlocalsnapshots /
+sudo mount_apfs -o nobrowse,rdonly -s com.apple.TimeMachine.<snap>.local / /tmp/imu-snap
+ls /tmp/imu-snap/Users/<you>/Library/Messages/chat.db  # an older copy
+```
+
 ## Recovery workflow
 
-<img src="./assets/recovery-flow.svg" alt="Five-step imessage-unsent workflow from snapshot to WAL recovery and cross-check" width="100%">
+<img src="./assets/recovery-flow.svg" alt="Six-step imessage-unsent workflow from snapshot through WAL recovery, cross-check, and archive" width="100%">
 
 This diagram mirrors `scripts/recover.sh`: snapshot the live Messages database family, resolve the target handle and candidate row, dump the retraction metadata, scan `chat.db-wal` for GUID-adjacent pre-retract text, then cross-check length and exporter output when available.
 
@@ -279,7 +377,7 @@ SQLite in **WAL journaling mode** (the default for `chat.db`) writes new transac
         ...
 ```
 
-Every transaction's modified pages are appended as full page images. Reads that follow walk the WAL backwards and use the most-recent frame for each page; the older frames stay in the file until SQLite **checkpoints** the WAL into the main `.db` (default trigger: ~1000 pages, ~1 MB at 4 KB page size, configurable via `wal_autocheckpoint`).
+Every transaction's modified pages are appended as full page images. Reads that follow walk the WAL backwards and use the most-recent frame for each page; the older frames stay in the file until SQLite **checkpoints** the WAL into the main `.db` (default trigger: ~1000 pages, ~4 MB at 4 KB page size, configurable via `wal_autocheckpoint`).
 
 When a message is retracted, two transactions hit the same page:
 
@@ -313,15 +411,19 @@ So immediately after the GUID's 36 ASCII bytes, the `text` column's bytes are in
 The recovery script does exactly this. For each occurrence of the GUID in the WAL:
 
 ```python
-after = data[guid_offset + 36 : guid_offset + 36 + 512]
+after = data[guid_offset + 36 : guid_offset + 36 + WINDOW]  # WINDOW default 8192
 end   = after.find(b'\x04\x0bstreamtyped')
 text  = after[:end].lstrip(b'\x00\x01\x02\x03').decode('utf-8')
 ```
+
+The scan window (`wal_extract.py --window`, default 8192 bytes) is bounded but generous enough for any message stored inline in a single SQLite leaf cell; the `otr.0.le` cross-check trims any over-capture back to the true length. A message whose text runs past the window logs a truncation warning rather than being dropped silently.
 
 Multiple GUID hits = multiple page-image versions. Frames where `text` is empty correspond to the post-retraction state; frames where `text` contains real bytes are pre-retraction.
 
 > [!TIP]
 > **Length cross-check.** The recovered string's `len(text)` should match `otr.0.le` from the `message_summary_info` plist. If they match exactly, you have the right bytes.
+
+![Recover and review — preserved pages, a terminal symbol, and an archive tray](assets/recover-and-review.jpg)
 
 ## Usage
 
@@ -353,8 +455,9 @@ cd imessage-unsent
 # Preview batch scope without quitting Messages or snapshotting chat.db
 ./scripts/recover.sh --handles-file handles.txt --dry-run
 
-# Read the report
-cat /tmp/imessage-recovery/report.txt
+# Read the report (pass --work DIR to keep artifacts at a known path)
+./scripts/recover.sh --handle '+15551234567' --work ./imu-out
+cat ./imu-out/report.txt
 
 # Optional: install the typedstream decoder for richer Vector 3 output
 pip3 install --user typedstream
@@ -362,7 +465,7 @@ pip3 install --user typedstream
 cargo install imessage-exporter
 ```
 
-The script writes everything under `/tmp/imessage-recovery/` (override with `--work /path`):
+By default the script writes everything under a private, unpredictable `mktemp -d` work dir (owner-only, removed on exit). Pass `--work /path` to write to a directory you keep — it's hardened to `0700` but never auto-deleted:
 
 | File                       | Content                                                |
 | -------------------------- | ------------------------------------------------------ |
@@ -404,7 +507,7 @@ The menu-bar icon flips from `xmark.octagon` (Daemon Down) to `checkmark.circle`
 
 - **"Open History"** → window listing recovered messages, "Open archive" reveals the archive folder in Finder.
 - **"Open Settings"** → daemon status, version, uptime, recovery count, last error, data dir.
-- The daemon also fires a native macOS notification on each recovery (the first one will trigger the macOS notification permission prompt).
+- Native macOS notifications are posted by the **menu bar app** (not the daemon — a non-bundled CLI cannot use `UNUserNotificationCenter`). Enable them via Settings → Notifications → "Enable notifications".
 
 Where things live after `make daemon-install`:
 
@@ -414,14 +517,36 @@ Where things live after `make daemon-install`:
 | `~/Library/Application Support/imessage-unsent/bin/imu-watcher`   | Installed daemon binary                  |
 | `~/Library/Application Support/imessage-unsent/scripts/`          | Copy of `scripts/` used by recovery      |
 | `~/Library/Application Support/imessage-unsent/archives/`         | One subdirectory per recovery (mode 0700)|
-| `~/Library/Application Support/imessage-unsent/daemon.sock`       | Read-only control socket (mode 0600)     |
-| `~/Library/Logs/imessage-unsent/watcher.log`                      | Daemon stdout + stderr                   |
+| `~/Library/Application Support/imessage-unsent/daemon.sock`       | Control socket (mode 0600; archive delete/compact only)|
+| `~/Library/Logs/imessage-unsent/watcher.log`                      | Daemon log — handles redacted, rotated at 4 MB |
+| `~/Library/Logs/imessage-unsent/watcher.err.log`                  | launchd stdout/stderr (crash output only) |
 | `~/.config/imessage-unsent/config.toml`                           | Optional config (defaults are fine)      |
+
+> [!NOTE]
+> `make daemon-uninstall` removes the LaunchAgent and binary but **intentionally
+> leaves** `archives/` (recovered plaintext), `state.json`, and logs behind so
+> forensic output survives an uninstall. Delete
+> `~/Library/Application Support/imessage-unsent/` yourself to remove all data.
 
 Tail the daemon log:
 
 ```bash
 tail -f ~/Library/Logs/imessage-unsent/watcher.log
+```
+
+> [!NOTE]
+> Correspondent handles are redacted to a salted fingerprint (`handle=h:3f9a…`) before
+> anything is written ([#174](https://github.com/tyhallcsu/imessage-unsent/issues/174)).
+> The fingerprint is stable, so lines about the same person still correlate, and the
+> salt lives at `~/Library/Application Support/imessage-unsent/log-salt` (0600) — an
+> unsalted hash of a phone number is a ~10^10 search space and would reverse in seconds.
+> `rowid` and `guid` are kept in the clear; they are what ties a line to its archive.
+>
+> **Logs written before this shipped are not redacted retroactively** — rewriting them
+> in place would be a false promise about data that has already been backed up. Delete
+> `watcher.log` if the old contents matter to you.
+
+```bash
 ```
 
 Uninstall (`launchctl bootout` + remove plist + remove installed binary/scripts):
@@ -436,11 +561,43 @@ Other useful targets:
 make daemon-build    # swift build daemon -c release (no install)
 make gui-build       # swift build gui -c release (no app bundle)
 make swift-test      # daemon + gui swift test in one shot
+make icon            # regenerate AppIcon.icns from assets/MacOS_AppIcon_iMessage_Unsent.png
 ```
+
+### App icon
+
+The macOS app icon source used by the build lives at [`assets/MacOS_AppIcon_iMessage_Unsent.png`](assets/MacOS_AppIcon_iMessage_Unsent.png) (1254×1254 PNG, **RGBA with transparent corners outside the squircle**). Vector design exports also live under [`assets/new-svg/`](assets/new-svg/), but the app bundle path still converts the PNG to `AppIcon.icns` (10 standard sizes, 16²–1024²) via [`scripts/build-app-icon.sh`](scripts/build-app-icon.sh) using `sips` + `iconutil`. The generated `.icns` is gitignored under `gui/.build/icon/` and regenerated on every release / dev build — both `scripts/build-release.sh` (the `iMessage Unsent.app` produced by `make release` / `make rc-smoke`) and `script/build_and_run.sh` (`make gui-run`) invoke the generator and stage the icon into `iMessage Unsent.app/Contents/Resources/`. The bundle declares it via `CFBundleIconFile = AppIcon` in [`gui/Info.plist`](gui/Info.plist).
+
+If you replace the source PNG: it MUST be RGBA with alpha=0 outside the rounded-square artwork. An RGB-only PNG with a baked-in black background will render as a black square in Finder/Get Info, because `sips` and `iconutil` faithfully preserve whatever's in the source. Verify with `sips -g hasAlpha assets/MacOS_AppIcon_iMessage_Unsent.png` (must report `yes`).
+
+After a fresh build, Finder may briefly show the cached old icon — `touch "dist/iMessage Unsent.app"` (or `killall Finder`) clears it.
+
+## Working-app checklist
+
+A six-step sanity loop for taking imessage-unsent from "fresh clone" to "trusted local install" — and verifying it before cutting a release:
+
+1. `make daemon-install` — builds the daemon in release mode and bootstraps the LaunchAgent.
+2. Grant Full Disk Access to the **installed** daemon binary at `~/Library/Application Support/imessage-unsent/bin/imu-watcher` (System Settings → Privacy & Security → Full Disk Access).
+3. `make gui-run` — launches the menu-bar app.
+4. Click **Health Check…** in the menu — every row should be `pass` or `info`. Fix any `fail`/`warn` rows using the remediation text shown.
+5. If the GUI itself can't launch (Gatekeeper, FDA prompt loop), run `make doctor` for the same diagnostic in your terminal.
+6. Before cutting a release, run `make rc-smoke` to prove the build/package/diagnose chain works end-to-end (see [Release-candidate smoke](#release-candidate-smoke) below).
+
+## Release-candidate smoke
+
+`make rc-smoke` runs a non-destructive local smoke that builds the daemon tarball + GUI .app zip, generates release notes, runs `app_doctor.sh`, and validates artifact integrity (sha256 sidecars, expected files inside the tarball/zip):
+
+```bash
+make rc-smoke                              # uses VERSION=v0.0.0-smoke and a temp dir
+make rc-smoke VERSION=v0.4.0-rc1           # real RC string, still a temp dir
+make rc-smoke VERSION=v0.4.0-rc1 OUTPUT_DIR=dist  # keep artifacts in dist/
+```
+
+It prints a `[PASS]`/`[FAIL]`/`[SKIP]` summary table at the end and exits nonzero on any failure. It deliberately does **not** install the LaunchAgent, request Full Disk Access, modify `~/Library/Messages`, require Apple signing secrets, or publish a GitHub release. Useful overrides: `IMU_RC_SKIP_SWIFT=1`, `IMU_RC_SKIP_SHELLCHECK=1`, `IMU_RC_KEEP_DIST=1`.
 
 ## Daemon control socket
 
-When the watcher daemon is running it serves a **read-only** Unix-domain socket at `~/Library/Application Support/imessage-unsent/daemon.sock` (mode `0600`, same-user only). The menu-bar app uses it to render status and the recovery history; you can also probe it directly:
+When the watcher daemon is running it serves a Unix-domain socket at `~/Library/Application Support/imessage-unsent/daemon.sock` (mode `0600`, same-user only) with a hard op allowlist: `ping`/`status`/`recent` are read-only; `delete` and `compact` mutate **archive directories only** — no socket op can ever touch the live `chat.db` or daemon config (see SECURITY.md). The menu-bar app uses it to render status and the recovery history; you can also probe it directly:
 
 ```bash
 # liveness check
@@ -451,24 +608,31 @@ echo '{"op":"ping"}' | nc -U ~/Library/Application\ Support/imessage-unsent/daem
 echo '{"op":"status"}' | nc -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
 # {"ok":true,"status":{"data_dir":"...","last_error":null,"last_wal_change_at":"...",
 #  "last_wal_size":4096,"notifications_show":true,"recovery_count":3,"started_at":"...",
-#  "state":"watching","uptime_seconds":42,"version":"0.2.0"}}
+#  "state":"watching","uptime_seconds":42,"version":"0.6.2"}}
 
 # most recent recoveries (limit 1..50, default 5)
 echo '{"op":"recent","limit":3}' | nc -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
 # {"ok":true,"recoveries":[{"archive_path":"...","detected_at":"...","error":null,
 #  "handle":"+15551234567","id":"2026-04-30T120000Z-101","recovered":true,"rowid":101,
-#  "text":"the recovered message text"}, ...]}
+#  "text":"the recovered message text","guid":"...","failure_category":null,
+#  "compaction_state":null}, ...]}
+
+# drop the chat.db snapshot family from one archive (keeps recovered text + manifest)
+echo '{"op":"compact","id":"2026-04-30T120000Z-101"}' | nc -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
+# {"bytes_reclaimed":1153433600,"compacted":"2026-04-30T120000Z-101","ok":true,"removed_files":[...]}
 ```
+
+`compact` refuses an archive that recovered no text (`"code":"no_recovered_text"`) — its snapshot is the only evidence left. Add `"force":true` (a JSON boolean; anything else is `bad_request`) to reclaim it anyway; the History window's **Compact all** only does this after a second, explicit confirmation. `recent` entries carry the message `guid` (retries of one unsend share it, and the History window shows them as one row) and the `failure_category` for archives that recovered nothing.
 
 Wire format: newline-delimited JSON, one request → one response → server closes the connection. Legacy plaintext `ping` is still accepted for one release.
 
-The dispatcher is a hard allowlist of `ping`, `status`, and `recent`. Anything else (`restore`, `delete`, anything novel) returns:
+The dispatcher is a hard allowlist of `ping`, `status`, `recent`, `delete`, and `compact`. The two read-only ops (`ping`/`status`/`recent`) surface daemon state; `delete` removes a single recovery archive directory and `compact` drops the bulky `chat.db` family from one archive while keeping the recovered text + manifest. **Both `delete` and `compact` mutate files under `~/Library/Application Support/imessage-unsent/archives/` — they never touch the live `chat.db`.** The archive `id` is validated against an anchored regex (`^\d{4}-\d{2}-\d{2}T\d{6}Z-\d+$`) so it cannot traverse out of the archives directory. Any op outside the allowlist returns:
 
 ```json
-{"ok":false,"error":{"code":"read_only","message":"op X is not permitted: control server is read-only"}}
+{"ok":false,"error":{"code":"read_only","message":"op X is not permitted: ..."}}
 ```
 
-This is the IPC-boundary half of the Notify-only invariant — see [How the guardrail is enforced](#how-the-guardrail-is-enforced) for the file-layer half.
+The **live-`chat.db`** half of the Notify-only invariant still holds absolutely — no socket op (or any other code path) writes to `~/Library/Messages/chat.db`. See [How the guardrail is enforced](#how-the-guardrail-is-enforced) for the file-layer detail.
 
 ## Sanitized case study
 
@@ -487,11 +651,11 @@ Total time from realizing the message was unsent → recovered text: ~25 minutes
 ## Modes — Recover vs Restore
 
 > [!IMPORTANT]
-> v0.2 ships **Recover (Notify-only)** and only Recover. Restore mode is a research track that requires explicit opt-in and a per-invocation consent flow. The CLI and daemon **never** modify live `chat.db` in any released code path.
+> Every release since v0.2 ships **Recover (Notify-only)** and only Recover. Restore mode is a research track that requires explicit opt-in and a per-invocation consent flow. The CLI and daemon **never** modify live `chat.db` in any released code path.
 
 |                              | **Recover** (Notify-only)                                | **Restore** (experimental, *not yet shipped*)              |
 | ---------------------------- | -------------------------------------------------------- | ---------------------------------------------------------- |
-| **Status**                   | ✅ Ships in v0.2                                          | 🚧 Tracked by [#16](https://github.com/tyhallcsu/imessage-unsent/issues/16); not implemented yet |
+| **Status**                   | ✅ Shipped (since v0.2)                                          | 🚧 Tracked by [#16](https://github.com/tyhallcsu/imessage-unsent/issues/16); not implemented yet |
 | **Live `chat.db` writes**    | **Never**. Read-only via `sqlite3 -readonly` and `SQLITE_OPEN_READONLY`. | Permitted only after consent flow + explicit opt-in.       |
 | **Apple Messages UI**        | Still shows "X unsent a message"                         | Would patch the row so the original text reappears         |
 | **iCloud sync risk**         | None (no writes)                                         | High — write may resync to other devices and overwrite     |
@@ -538,7 +702,7 @@ If you find a code path that bypasses either layer, that's a bug — please file
 | `typedstream` (pip)   | optional  | `pip3 install --user typedstream`             |
 | `imessage-exporter`   | optional  | `cargo install imessage-exporter`             |
 
-Verified on macOS 15 (Sequoia, Darwin 24.x). The retraction feature itself shipped in macOS 13 / iOS 16, so the schema-level technique is expected to apply from macOS 13+ — but column semantics (specifically the `date_retracted` vs `date_edited` distinction documented above) have only been confirmed on Darwin 24.x in this codebase. Validate before relying on this on earlier macOS versions.
+Verified on macOS 15 (Sequoia, Darwin 24.x). The retraction feature itself shipped in macOS 13 / iOS 16, so the schema-level technique is expected to apply from macOS 13+ — but column semantics (specifically the `date_retracted` vs `date_edited` distinction documented above) have only been confirmed on Darwin 24.x in this codebase. It has **not** been re-verified on macOS 26 / Darwin 25 or later, where the retraction predicate is assumed-but-unproven. Validate the `date_edited != 0 AND is_empty = 1` predicate against a known unsend before relying on this on any macOS version other than Sequoia / Darwin 24.x.
 
 ## Privacy and legal
 

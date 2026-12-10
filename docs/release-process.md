@@ -11,7 +11,7 @@ containing:
 
 - `imu-watcher-vX.Y.Z-arm64.tar.gz` — daemon binary + recovery scripts +
   LaunchAgent template
-- `IMUMenuBar-vX.Y.Z.zip` — menu bar app bundle
+- `iMessage-Unsent-vX.Y.Z.zip` — menu bar app bundle (extracts to `iMessage Unsent.app`)
 - `imessage-unsent-vX.Y.Z-source.tar.gz` — source archive (preserved for
   packagers and forks)
 - A `.sha256` companion next to each artifact
@@ -71,24 +71,32 @@ make release-notes VERSION=v0.4.0
 
 ## Signing and notarization
 
-**Current status: artifacts are unsigned.** macOS Gatekeeper will warn on
-first launch. Users can clear the warning with
-`xattr -d com.apple.quarantine <path>` or wait for a signed build.
+**Current status: signing + notarization are implemented and credential-gated**
+(issue #20, closed). [`scripts/build-release.sh`](../scripts/build-release.sh)
+invokes [`scripts/sign-release.sh`](../scripts/sign-release.sh), which signs the
+daemon binary and the `.app` with the Developer ID Application cert + Hardened
+Runtime and notarizes when the Apple secrets below are present. When the secrets
+are **absent** (forks, local `make rc-smoke`), signing degrades gracefully: an
+ad-hoc `codesign --sign -` fallback (PR #101) is applied so the build still runs,
+and unsigned/ad-hoc artifacts are produced. Ad-hoc/unsigned builds still trip
+Gatekeeper on first launch — clear with `xattr -d com.apple.quarantine <path>`.
 
-The plan to wire signing/notarization is tracked in
-[issue #20](https://github.com/tyhallcsu/imessage-unsent/issues/20).
-The release script is structured so that adding a `scripts/sign-release.sh`
-step in front of the `tar`/`zip` operations is a drop-in change.
+See [`docs/code-signing.md`](code-signing.md) for the full pipeline.
 
-When signing is added, the following GitHub Actions secrets will be required:
+The following GitHub Actions secrets enable full Developer ID signing + notarization:
 
 | Secret | Purpose |
 |---|---|
 | `APPLE_DEVELOPER_ID_CERT_BASE64` | Developer ID Application cert (`.p12`), base64-encoded |
 | `APPLE_DEVELOPER_ID_CERT_PASSWORD` | Password for the `.p12` |
-| `APPLE_NOTARIZE_USER` | App Store Connect API key issuer ID OR Apple ID for notarytool |
-| `APPLE_NOTARIZE_PASSWORD` | Notary service password (or App Store Connect API key) |
+| `APPLE_DEVELOPER_ID_NAME` | Exact certificate common name codesign signs with (e.g. `Developer ID Application: <handle> (TEAMID)`) — **required**; without it signing skips |
 | `APPLE_TEAM_ID` | Developer Team ID |
+| `APPLE_NOTARIZE_USER` | Apple ID for `notarytool submit --apple-id` |
+| `APPLE_NOTARIZE_PASSWORD` | App-specific password for that Apple ID |
+
+All four `APPLE_DEVELOPER_ID_*`/`APPLE_TEAM_ID` signing secrets must be
+present for signing to run at all; the two notarize secrets additionally
+enable notarization + stapling. See `scripts/sign-release.sh`.
 
 If any are missing, the signing step will skip with a clear log and the
 unsigned artifacts will still be uploaded — forks should not be blocked from
@@ -96,12 +104,22 @@ producing testable builds.
 
 ## What the workflow does, in order
 
-1. **Verify the tag** matches `vMAJOR.MINOR.PATCH(-prerelease)?`. Reject otherwise.
-2. **Restore caches** for `daemon/.build` and `gui/.build`.
-3. **Run tests** for both Swift packages — a red test gates the release.
-4. **`scripts/build-release.sh`** builds release-mode binaries, assembles the
+1. **Verify the tag**: semver shape (`vMAJOR.MINOR.PATCH(-prerelease)?`) AND
+   ancestry — the tag must point at a commit already on `origin/main`
+   (CI-on-main is the test gate; the workflow deliberately does **not**
+   re-run Swift tests).
+2. **Check out the verified tag** in every job, so re-building an old tag
+   ships that tag's tree and notes, not `main` HEAD.
+3. **Version-drift gate**: `imuDaemonVersion` in
+   `daemon/Sources/IMUCore/Version.swift` must match the tag's base semver,
+   or the build fails.
+4. **Restore caches** for `daemon/.build` and `gui/.build`, then
+   **`scripts/build-release.sh`** builds release-mode binaries, assembles the
    GUI .app bundle (with `CFBundleShortVersionString` and `CFBundleVersion`
-   set from the tag), and produces tarball + zip + sha256s.
+   set from the tag), regenerates `AppIcon.icns` from
+   `assets/MacOS_AppIcon_iMessage_Unsent.png` via `scripts/build-app-icon.sh`
+   and stages it into `iMessage Unsent.app/Contents/Resources/` before signing,
+   and produces tarball + zip + sha256s.
 5. **`scripts/release-notes.sh`** generates Markdown notes from conventional
    commits since the previous tag.
 6. **Build a source tarball** (preserved from the v0.1 release process for
@@ -114,9 +132,10 @@ producing testable builds.
 - **Tag rejected as not semver** — the tag must start with `v` and use three
   numeric components (`v0.4.0`), with an optional `-prerelease` suffix
   (`v0.4.0-rc1`). Double-check for typos like `0.4.0` or `v0.4`.
-- **Tests fail in the workflow but pass locally** — the workflow uses cached
+- **Build fails only in the workflow** — the release build uses cached
   `.build` directories. Bump cache keys or delete the cache from the Actions
-  UI to force a clean build.
+  UI to force a clean build. (Swift *tests* never run in this workflow —
+  they are gated by CI on `main` before the tag can pass the ancestry check.)
 - **Release exists already** — the workflow uses `gh release create`, which
   fails if the tag already has a release. Delete the existing release (and
   the underlying tag if needed) before re-running. Don't re-tag the same

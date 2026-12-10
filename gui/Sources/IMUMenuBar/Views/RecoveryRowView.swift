@@ -6,6 +6,28 @@ struct RecoveryRowView: View {
   let entry: ArchiveHistoryEntryDTO
   let displayName: String?
   let avatarImageData: Data?
+  let archiveStats: ArchiveStatsProvider.Stats?
+  /// Archives behind this row (retries of one unsend share a GUID). `archiveStats`
+  /// is already summed across all of them.
+  let attemptCount: Int
+  /// Every archive behind the row is compacted or slimmed.
+  let isFullyCompacted: Bool
+
+  init(
+    entry: ArchiveHistoryEntryDTO,
+    displayName: String?,
+    avatarImageData: Data?,
+    archiveStats: ArchiveStatsProvider.Stats? = nil,
+    attemptCount: Int = 1,
+    isFullyCompacted: Bool? = nil
+  ) {
+    self.entry = entry
+    self.displayName = displayName
+    self.avatarImageData = avatarImageData
+    self.archiveStats = archiveStats
+    self.attemptCount = attemptCount
+    self.isFullyCompacted = isFullyCompacted ?? !entry.isCompactable
+  }
 
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
@@ -26,6 +48,26 @@ struct RecoveryRowView: View {
           Text(Self.relativeTimeString(from: entry.detectedAt))
             .font(.caption)
             .foregroundStyle(.secondary)
+          if let archiveStats {
+            Text("·")
+              .foregroundStyle(.tertiary)
+            Text(archiveStats.humanSize)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .help("Archive size on disk: \(archiveStats.bytes) bytes across \(archiveStats.fileCount) files")
+          }
+          if attemptCount > 1 {
+            Text("·")
+              .foregroundStyle(.tertiary)
+            chip("\(attemptCount) attempts")
+              .help("The daemon archived this unsend \(attemptCount) times. Size, Delete and Compact cover every attempt.")
+          }
+          if isFullyCompacted {
+            Text("·")
+              .foregroundStyle(.tertiary)
+            chip(entry.isSlimmed ? "Slimmed" : "Compacted")
+              .help("Snapshot files dropped to reclaim disk space; recovered text retained.")
+          }
         }
       }
 
@@ -34,16 +76,22 @@ struct RecoveryRowView: View {
     }
     .padding(.vertical, 4)
     .contentShape(Rectangle())
+    // One element per row for VoiceOver: "message, sender, time, status"
+    // instead of five separate stops.
+    .accessibilityElement(children: .combine)
   }
 
   private var titleLine: String {
-    if let text = entry.text, !text.isEmpty {
-      return text
-    }
-    if let error = entry.error, !error.isEmpty {
-      return error
-    }
-    return "(text not recoverable)"
+    entry.historyTitle
+  }
+
+  private func chip(_ label: String) -> some View {
+    Text(label)
+      .font(.caption2)
+      .foregroundStyle(.secondary)
+      .padding(.horizontal, 4)
+      .padding(.vertical, 1)
+      .background(RoundedRectangle(cornerRadius: 3).fill(.quaternary))
   }
 
   @ViewBuilder
@@ -53,6 +101,7 @@ struct RecoveryRowView: View {
         .resizable()
         .scaledToFill()
         .clipShape(Circle())
+        .accessibilityHidden(true)
     } else {
       ZStack {
         Circle().fill(Color.accentColor.opacity(0.18))
@@ -74,8 +123,18 @@ struct RecoveryRowView: View {
       Label("Not recoverable", systemImage: "exclamationmark.triangle.fill")
         .labelStyle(.iconOnly)
         .foregroundStyle(.orange)
-        .help(entry.error ?? "Not recoverable")
+        .help(badgeTooltip)
     }
+  }
+
+  private var badgeTooltip: String {
+    if let category = entry.failureCategory {
+      if let hint = category.actionableHint {
+        return "\(category.displayMessage)\n\n\(hint)"
+      }
+      return category.displayMessage
+    }
+    return entry.error ?? "Not recoverable"
   }
 
   static func initials(displayName: String?, handle: String) -> String {

@@ -93,6 +93,103 @@ final class ArchivePipelineTests: XCTestCase {
     XCTAssertTrue(remainingArchives.contains(complete.archiveDir.lastPathComponent))
   }
 
+  func testArchivePipelineCapturesChattyRecoveryWithoutDeadlock() throws {
+    let root = try makeTemporaryDirectory()
+    defer {
+      try? FileManager.default.removeItem(at: root)
+    }
+
+    let liveDir = root.appendingPathComponent("Messages", isDirectory: true)
+    let archivesDir = root.appendingPathComponent("archives", isDirectory: true)
+    try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+    try Data("synthetic db".utf8).write(to: liveDir.appendingPathComponent("chat.db", isDirectory: false))
+    // Emits ~200 KB to stderr (past the ~64 KB pipe buffer) before its JSON —
+    // the exact shape that deadlocked the old drain-after-wait implementation.
+    let chatty = try makeExecutableScript(
+      in: root,
+      name: "recover-chatty.sh",
+      body: """
+      #!/usr/bin/env bash
+      head -c 200000 /dev/zero | tr '\\0' 'X' >&2
+      echo '{"schema_version":1,"recovered":{"text_b64":"aGVsbG8="}}'
+      exit 0
+      """
+    )
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: liveDir,
+      archivesDir: archivesDir,
+      recoverScriptURL: chatty,
+      retentionLimit: 100
+    )
+
+    let started = Date()
+    let complete = try pipeline.archive(
+      event: RetractionDetected(rowid: 7, guid: "guid-7", handle: "+15550007000", editedAt: 7),
+      detectedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    let elapsed = Date().timeIntervalSince(started)
+
+    XCTAssertTrue(complete.recovered)
+    XCTAssertLessThan(elapsed, 20, "chatty recovery must not deadlock")
+    let recovery = try readJSON(complete.archiveDir.appendingPathComponent("recovery.json"))
+    let recovered = try XCTUnwrap(recovery["recovered"] as? [String: Any])
+    XCTAssertEqual(recovered["text_b64"] as? String, "aGVsbG8=")
+    let stderrData = try Data(contentsOf: complete.archiveDir.appendingPathComponent("recovery.stderr.txt"))
+    XCTAssertEqual(stderrData.count, 200_000, "full stderr captured for diagnostics")
+  }
+
+  func testArchivePipelineTimesOutHungRecoveryAndReportsScriptError() throws {
+    let root = try makeTemporaryDirectory()
+    defer {
+      try? FileManager.default.removeItem(at: root)
+    }
+
+    let liveDir = root.appendingPathComponent("Messages", isDirectory: true)
+    let archivesDir = root.appendingPathComponent("archives", isDirectory: true)
+    try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+    try Data("synthetic db".utf8).write(to: liveDir.appendingPathComponent("chat.db", isDirectory: false))
+    let doneMarker = root.appendingPathComponent("recovery-done", isDirectory: false)
+    let hang = try makeExecutableScript(
+      in: root,
+      name: "recover-hang.sh",
+      body: """
+      #!/usr/bin/env bash
+      sleep 10
+      echo done > "\(doneMarker.path)"
+      """
+    )
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: liveDir,
+      archivesDir: archivesDir,
+      recoverScriptURL: hang,
+      retentionLimit: 100,
+      recoveryTimeout: 1,
+      terminationGrace: 0.5
+    )
+
+    let started = Date()
+    let complete = try pipeline.archive(
+      event: RetractionDetected(rowid: 8, guid: "guid-8", handle: "+15550008000", editedAt: 8),
+      detectedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    let elapsed = Date().timeIntervalSince(started)
+
+    XCTAssertFalse(complete.recovered)
+    XCTAssertLessThan(elapsed, 8, "hung recovery must be bounded, not block the watcher forever")
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: doneMarker.path),
+      "hung recovery must be killed before it finishes"
+    )
+    let manifest = try readJSON(complete.archiveDir.appendingPathComponent("manifest.json"))
+    let recovery = try XCTUnwrap(manifest["recovery"] as? [String: Any])
+    XCTAssertEqual(recovery["failure_category"] as? String, "script_error")
+    XCTAssertEqual(recovery["recovered"] as? Bool, false)
+    XCTAssertTrue(
+      (recovery["error"] as? String)?.contains("timed out") == true,
+      "error should explain the timeout"
+    )
+  }
+
   private func copyFixtureDBFamily(to destination: URL) throws {
     let fixtures = destination
       .deletingLastPathComponent()
@@ -173,5 +270,119 @@ private enum ArchivePipelineTestError: Error, LocalizedError {
     case let .processFailed(message):
       return "archive pipeline test process failed: \(message)"
     }
+  }
+}
+
+// MARK: - #169 — the rolling WAL buffer must reach recover.sh
+
+extension ArchivePipelineTests {
+  /// The regression that would have caught #169: recovery possible ONLY from
+  /// `wal-history/`.
+  ///
+  /// Setup mirrors the real failure — SQLite has checkpointed the live WAL, so the
+  /// pre-retract page survives only in the rolling buffer. Two separate defects had
+  /// to be fixed for this to pass: the buffer was copied into the archive *after*
+  /// recover.sh ran, and the history scan sat inside the `else` of
+  /// `if [[ ! -s "$WAL" ]]` so it was skipped precisely when the live WAL was empty.
+  func testRecoveryFromWALHistoryAloneWhenTheLiveWALIsCheckpointed() throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let liveDir = root.appendingPathComponent("Messages", isDirectory: true)
+    try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+    try copyFixtureDBFamily(to: liveDir)
+
+    let bufferDir = root.appendingPathComponent("wal-history", isDirectory: true)
+    try FileManager.default.createDirectory(at: bufferDir, withIntermediateDirectories: true)
+    try checkpointAwayTheLiveWAL(in: liveDir, preservingInto: bufferDir)
+
+    let snapshotter = WALSnapshotter(
+      walURL: liveDir.appendingPathComponent("chat.db-wal", isDirectory: false),
+      storeDir: bufferDir
+    )
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: liveDir,
+      archivesDir: root.appendingPathComponent("archives", isDirectory: true),
+      recoverScriptURL: repoRoot().appendingPathComponent("scripts/recover.sh", isDirectory: false),
+      retentionLimit: 100,
+      walSnapshotter: snapshotter
+    )
+
+    let complete = try pipeline.archive(event: fixtureRetraction())
+
+    let archived = (try? FileManager.default.contentsOfDirectory(
+      atPath: complete.archiveDir.appendingPathComponent("wal-history").path
+    )) ?? []
+    XCTAssertTrue(archived.contains { $0.hasSuffix(".db-wal") }, "buffer must reach the archive")
+
+    let report = try readJSON(complete.archiveDir.appendingPathComponent("recovery.json"))
+    let recovered = try XCTUnwrap(report["recovered"] as? [String: Any])
+    let textB64 = try XCTUnwrap(
+      recovered["text_b64"] as? String,
+      "recovery must succeed from wal-history alone; nil means the buffer reached "
+        + "recover.sh too late, or the history scan was skipped (#169)"
+    )
+    XCTAssertEqual(
+      String(data: try XCTUnwrap(Data(base64Encoded: textB64)), encoding: .utf8),
+      "Recovered fixture message: hello WAL data!"
+    )
+    XCTAssertTrue(complete.recovered)
+  }
+
+  /// Negative control. Same checkpointed database, no buffer — recovery must fail.
+  /// Without this the test above would prove nothing about `wal-history/`.
+  func testCheckpointedLiveWALWithoutABufferCannotRecover() throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let liveDir = root.appendingPathComponent("Messages", isDirectory: true)
+    try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+    try copyFixtureDBFamily(to: liveDir)
+    try checkpointAwayTheLiveWAL(in: liveDir, preservingInto: nil)
+
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: liveDir,
+      archivesDir: root.appendingPathComponent("archives", isDirectory: true),
+      recoverScriptURL: repoRoot().appendingPathComponent("scripts/recover.sh", isDirectory: false),
+      retentionLimit: 100
+    )
+    let complete = try pipeline.archive(event: fixtureRetraction())
+    XCTAssertFalse(
+      complete.recovered,
+      "with the pre-retract page in neither the live WAL nor a buffer there is nothing to find"
+    )
+  }
+
+  private func fixtureRetraction() -> RetractionDetected {
+    RetractionDetected(
+      rowid: 200,
+      guid: "00000000-0000-0000-0000-000000000001",
+      handle: "+15551234567",
+      editedAt: 797_000_030_000_000_010
+    )
+  }
+
+  /// Reproduce SQLite having checkpointed the WAL into chat.db: the row is still
+  /// there in its post-retraction state, and the pre-retract page image is gone
+  /// from the live WAL — surviving only wherever we copied it first.
+  private func checkpointAwayTheLiveWAL(in liveDir: URL, preservingInto buffer: URL?) throws {
+    let wal = liveDir.appendingPathComponent("chat.db-wal", isDirectory: false)
+    if let buffer {
+      try FileManager.default.copyItem(
+        at: wal,
+        to: buffer.appendingPathComponent("2026-08-04T000000Z-1.db-wal", isDirectory: false)
+      )
+    }
+    try runProcess(
+      URL(fileURLWithPath: "/usr/bin/sqlite3"),
+      arguments: [
+        liveDir.appendingPathComponent("chat.db", isDirectory: false).path,
+        "PRAGMA wal_checkpoint(TRUNCATE);"
+      ]
+    )
+    // sqlite3 removes the WAL on close; recreate it empty so the daemon's snapshot
+    // step sees the same shape a live post-checkpoint Messages install has.
+    try? FileManager.default.removeItem(at: wal)
+    FileManager.default.createFile(atPath: wal.path, contents: Data())
   }
 }

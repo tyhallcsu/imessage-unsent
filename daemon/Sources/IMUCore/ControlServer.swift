@@ -8,6 +8,7 @@ public enum ControlServerError: Error, LocalizedError {
   case bindFailed(String)
   case listenFailed(String)
   case alreadyStarted
+  case socketInUse(String)
 
   public var errorDescription: String? {
     switch self {
@@ -21,6 +22,8 @@ public enum ControlServerError: Error, LocalizedError {
       return "failed to listen on control socket: \(message)"
     case .alreadyStarted:
       return "control server already started"
+    case let .socketInUse(path):
+      return "another control server is already listening at \(path) — refusing to steal its socket"
     }
   }
 }
@@ -29,6 +32,9 @@ public final class ControlServer {
   public let socketPath: URL
   private let statusBoard: DaemonStatusBoard
   private let historyReader: ArchiveHistoryReader
+  /// Optional so tests and any caller without Full Disk Access simply get no
+  /// names rather than a failure (#179).
+  private let addressBook: AddressBookDirectory?
   private let version: String
   private let dataDir: URL
   private let notificationsShow: Bool
@@ -39,9 +45,16 @@ public final class ControlServer {
   private let clientQueue = DispatchQueue(label: "com.imu.control.client", attributes: .concurrent)
   private let clientSemaphore = DispatchSemaphore(value: 4)
 
-  private var listenFD: Int32 = -1
   private var acceptSource: DispatchSourceRead?
+  // Signaled by the accept source's cancel handler once the listen fd has been
+  // closed, so stop() can block until teardown is truly complete.
+  private var acceptCancelSemaphore: DispatchSemaphore?
   private var started = false
+  // Inode of the socket file THIS server bound. stop() only unlinks the path
+  // while it still points at our inode — another process may have replaced
+  // the file, and deleting theirs takes a healthy server offline (#141).
+  // Guarded by lifecycleQueue like the rest of the lifecycle state.
+  private var boundInode: ino_t?
 
   public init(
     socketPath: URL,
@@ -50,6 +63,7 @@ public final class ControlServer {
     version: String = imuDaemonVersion,
     dataDir: URL,
     notificationsShow: Bool,
+    addressBook: AddressBookDirectory? = nil,
     logger: ((String) -> Void)? = nil
   ) {
     self.socketPath = socketPath
@@ -58,6 +72,7 @@ public final class ControlServer {
     self.version = version
     self.dataDir = dataDir
     self.notificationsShow = notificationsShow
+    self.addressBook = addressBook
     self.logger = logger
   }
 
@@ -91,8 +106,17 @@ public final class ControlServer {
         throw ControlServerError.socketCreationFailed(Self.errnoString())
       }
 
-      // Best-effort cleanup of stale socket file.
-      _ = Darwin.unlink(path)
+      // Reclaim the path ONLY when no listener answers. Unconditional unlink
+      // let a second daemon instance silently steal the socket out from under
+      // the healthy LaunchAgent (#141): the old server kept serving an
+      // orphaned inode while every new client reached the newcomer.
+      if FileManager.default.fileExists(atPath: path) {
+        if Self.socketHasListener(path: path, pathBytes: pathBytes) {
+          Darwin.close(fd)
+          throw ControlServerError.socketInUse(path)
+        }
+        _ = Darwin.unlink(path)
+      }
 
       addr.sun_family = sa_family_t(AF_UNIX)
       withUnsafeMutableBytes(of: &addr.sun_path) { rawBuffer in
@@ -115,6 +139,9 @@ public final class ControlServer {
 
       _ = Darwin.chmod(path, 0o600)
 
+      var boundStat = stat()
+      boundInode = lstat(path, &boundStat) == 0 ? boundStat.st_ino : nil
+
       guard Darwin.listen(fd, 4) == 0 else {
         let message = Self.errnoString()
         Darwin.close(fd)
@@ -127,12 +154,25 @@ public final class ControlServer {
 
       let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
       source.setEventHandler { [weak self] in
-        self?.acceptPendingConnections()
+        // Use the captured `fd`, never an instance field: reading a mutable
+        // `listenFD` off the accept queue while stop() rewrote it was a data
+        // race (#124, confirmed by ThreadSanitizer at the accept(2) call).
+        self?.acceptPendingConnections(listenFD: fd)
+      }
+      // Close the listen fd ONLY from the cancel handler. libdispatch guarantees
+      // this runs after the source is fully torn down (no in-flight or future
+      // event handlers), so the fd is never closed out from under a live
+      // DispatchSourceRead — that misuse is what traps (SIGTRAP) under fd reuse
+      // in the full test suite (#124). The semaphore lets stop() wait for it.
+      let cancelSemaphore = DispatchSemaphore(value: 0)
+      source.setCancelHandler {
+        Darwin.close(fd)
+        cancelSemaphore.signal()
       }
       source.resume()
 
-      listenFD = fd
       acceptSource = source
+      acceptCancelSemaphore = cancelSemaphore
       started = true
       logger?("control server listening path=\(path)")
     }
@@ -143,19 +183,30 @@ public final class ControlServer {
       guard started else {
         return
       }
-      acceptSource?.cancel()
-      acceptSource = nil
-      if listenFD >= 0 {
-        Darwin.close(listenFD)
-        listenFD = -1
-      }
-      _ = Darwin.unlink(socketPath.path)
       started = false
+      let source = acceptSource
+      let cancelSemaphore = acceptCancelSemaphore
+      acceptSource = nil
+      acceptCancelSemaphore = nil
+      var currentStat = stat()
+      if let boundInode,
+         lstat(socketPath.path, &currentStat) == 0,
+         currentStat.st_ino == boundInode {
+        _ = Darwin.unlink(socketPath.path)
+      }
+      boundInode = nil
+      // Cancel the accept source and wait (bounded) for its cancel handler to
+      // close the listen fd. This makes teardown deterministic and guarantees
+      // libdispatch is finished with the fd before it can be reused (#124).
+      source?.cancel()
+      if source != nil {
+        _ = cancelSemaphore?.wait(timeout: .now() + 2)
+      }
       logger?("control server stopped")
     }
   }
 
-  private func acceptPendingConnections() {
+  private func acceptPendingConnections(listenFD: Int32) {
     while true {
       var clientAddr = sockaddr()
       var clientLen = socklen_t(MemoryLayout<sockaddr>.size)
@@ -169,6 +220,12 @@ public final class ControlServer {
       // governs read timeouts instead of recv() returning EAGAIN immediately.
       let clientFlags = fcntl(clientFD, F_GETFL, 0)
       _ = fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
+
+      // A client that disconnects between request and response (GUI force
+      // quit, Ctrl-C'd nc) must yield EPIPE from send(2), not a SIGPIPE that
+      // kills the whole daemon (#141).
+      var noSigPipe: Int32 = 1
+      _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
       if clientSemaphore.wait(timeout: .now()) == .timedOut {
         Darwin.close(clientFD)
@@ -227,10 +284,24 @@ public final class ControlServer {
       return makeRecent(limit: limit)
     case "delete":
       return makeDelete(id: object["id"] as? String)
+    case "compact":
+      // `force` must be a real JSON boolean: `1` or `"yes"` bridge to `true`
+      // through NSNumber/`as? Bool` rules, and a typo here deletes the only
+      // snapshot of an archive that recovered nothing.
+      let force: Bool
+      switch object["force"] {
+      case .none, .some(is NSNull):
+        force = false
+      case let .some(number as NSNumber) where CFGetTypeID(number) == CFBooleanGetTypeID():
+        force = number.boolValue
+      default:
+        return makeError(code: "bad_request", message: "force must be a boolean")
+      }
+      return makeCompact(id: object["id"] as? String, force: force)
     default:
       return makeError(
         code: "read_only",
-        message: "op \(op) is not permitted: control server only allows ping/status/recent/delete"
+        message: "op \(op) is not permitted: control server only allows ping/status/recent/delete/compact"
       )
     }
   }
@@ -252,7 +323,9 @@ public final class ControlServer {
       "recovery_count": snap.recoveryCount,
       "last_error": snap.lastError as Any? ?? NSNull(),
       "data_dir": dataDir.path,
-      "notifications_show": notificationsShow
+      "notifications_show": notificationsShow,
+      "chat_db_readable": snap.chatDBReadable as Any? ?? NSNull(),
+      "chat_db_probed_at": snap.chatDBProbedAt.map(Self.isoString) as Any? ?? NSNull()
     ]
     return encodeJSON(["ok": true, "status": status])
   }
@@ -264,11 +337,20 @@ public final class ControlServer {
         "id": entry.id,
         "detected_at": entry.detectedAt,
         "handle": entry.handle,
+        // #179: the GUI cannot resolve this itself on an ad-hoc build, so the
+        // daemon — which has FDA — does it and sends the name along.
+        // `unredacted()` is the one sanctioned way to get the plaintext name, and
+        // this is its only caller — the GUI needs the real string to display.
+        "display_name": (addressBook?.displayName(forHandle: entry.handle)?.unredacted())
+          as Any? ?? NSNull(),
         "rowid": entry.rowid,
         "recovered": entry.recovered,
         "text": entry.text as Any? ?? NSNull(),
         "error": entry.error as Any? ?? NSNull(),
-        "archive_path": entry.archivePath
+        "archive_path": entry.archivePath,
+        "compaction_state": entry.compactionState as Any? ?? NSNull(),
+        "failure_category": entry.failureCategory?.rawValue as Any? ?? NSNull(),
+        "guid": entry.guid as Any? ?? NSNull()
       ]
     }
     return encodeJSON(["ok": true, "recoveries": recoveries])
@@ -297,6 +379,49 @@ public final class ControlServer {
       return makeError(code: "internal_error", message: "delete failed: \(error.localizedDescription)")
     }
     return encodeJSON(["ok": true, "deleted": id])
+  }
+
+  /// `force` reaches `ArchiveCompactor.compact(archiveDir:force:)` unchanged:
+  /// false keeps the #172 refusal for archives without recovered text; true is
+  /// the GUI's explicitly confirmed "reclaim space from an archive that
+  /// recovered nothing".
+  private func makeCompact(id: String?, force: Bool) -> Data {
+    guard let id, !id.isEmpty else {
+      return makeError(code: "bad_request", message: "missing or empty id")
+    }
+    let nsId = id as NSString
+    let isWellFormed = ArchiveHistoryReader.archiveDirectoryNamePattern.firstMatch(
+      in: id,
+      range: NSRange(location: 0, length: nsId.length)
+    ) != nil
+    guard isWellFormed else {
+      return makeError(code: "bad_request", message: "invalid archive id")
+    }
+    let target = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
+    do {
+      let result = try ArchiveCompactor.compact(archiveDir: target, force: force)
+      logger?("compact ok id=\(id) force=\(force) bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)")
+      return encodeJSON([
+        "ok": true,
+        "compacted": id,
+        "bytes_reclaimed": result.bytesReclaimed,
+        "removed_files": result.removedFiles
+      ])
+    } catch let error as ArchiveCompactionError {
+      let code: String
+      switch error {
+      case .archiveNotFound: code = "not_found"
+      case .alreadyCompacted: code = "already_compacted"
+      case .manifestUnreadable, .recoveryUnreadable: code = "bad_request"
+      // Distinct code: this is not a malformed request, it is a refusal to
+      // destroy the only copy of something. A client shouldn't retry it as-is (#172).
+      case .noRecoveredText: code = "no_recovered_text"
+      case .writeFailed, .recoveredArchive: code = "internal_error"
+      }
+      return makeError(code: code, message: error.localizedDescription)
+    } catch {
+      return makeError(code: "internal_error", message: "compact failed: \(error.localizedDescription)")
+    }
   }
 
   private func makeError(code: String, message: String) -> Data {
@@ -347,6 +472,31 @@ public final class ControlServer {
 
   private static func errnoString() -> String {
     String(cString: strerror(errno))
+  }
+
+  /// True when a live server is accepting on `path`. connect(2) on a Unix
+  /// socket resolves locally and immediately: success means a listener owns
+  /// the file; ECONNREFUSED/ENOENT mean the file is stale and safe to unlink.
+  private static func socketHasListener(path: String, pathBytes: [CChar]) -> Bool {
+    let probeFD = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard probeFD >= 0 else {
+      return false
+    }
+    defer { Darwin.close(probeFD) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuffer in
+      let buffer = rawBuffer.bindMemory(to: CChar.self)
+      for index in pathBytes.indices {
+        buffer[index] = pathBytes[index]
+      }
+    }
+    let result = withUnsafePointer(to: &addr) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+        Darwin.connect(probeFD, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    return result == 0
   }
 
   private static let isoFormatter: ISO8601DateFormatter = {

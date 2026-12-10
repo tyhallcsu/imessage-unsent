@@ -9,6 +9,12 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
   public let text: String?
   public let error: String?
   public let archivePath: String
+  public let failureCategory: RecoveryFailureCategory?
+  public let compactionState: String?
+  /// Message GUID from the manifest. Several archives can share one: a
+  /// daemon bug archived each failed event three times, and the GUI collapses
+  /// those retries into one History row keyed on this.
+  public let guid: String?
 
   enum CodingKeys: String, CodingKey {
     case id
@@ -19,6 +25,9 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
     case text
     case error
     case archivePath = "archive_path"
+    case failureCategory = "failure_category"
+    case compactionState = "compaction_state"
+    case guid
   }
 
   public init(
@@ -29,7 +38,10 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
     recovered: Bool,
     text: String?,
     error: String?,
-    archivePath: String
+    archivePath: String,
+    failureCategory: RecoveryFailureCategory? = nil,
+    compactionState: String? = nil,
+    guid: String? = nil
   ) {
     self.id = id
     self.detectedAt = detectedAt
@@ -39,6 +51,24 @@ public struct ArchiveHistoryEntry: Codable, Equatable {
     self.text = text
     self.error = error
     self.archivePath = archivePath
+    self.failureCategory = failureCategory
+    self.compactionState = compactionState
+    self.guid = guid
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.id = try c.decode(String.self, forKey: .id)
+    self.detectedAt = try c.decode(String.self, forKey: .detectedAt)
+    self.handle = try c.decode(String.self, forKey: .handle)
+    self.rowid = try c.decode(Int64.self, forKey: .rowid)
+    self.recovered = try c.decode(Bool.self, forKey: .recovered)
+    self.text = try c.decodeIfPresent(String.self, forKey: .text)
+    self.error = try c.decodeIfPresent(String.self, forKey: .error)
+    self.archivePath = try c.decode(String.self, forKey: .archivePath)
+    self.failureCategory = try c.decodeIfPresent(RecoveryFailureCategory.self, forKey: .failureCategory)
+    self.compactionState = try c.decodeIfPresent(String.self, forKey: .compactionState)
+    self.guid = try c.decodeIfPresent(String.self, forKey: .guid)
   }
 }
 
@@ -115,22 +145,27 @@ public struct ArchiveHistoryReader {
     var recovered = manifest.recovery?.recovered ?? false
     var text: String?
     var error = manifest.recovery?.error
+    var failureCategory = manifest.recovery?.failureCategory
 
     if let recoveryData = try? Data(contentsOf: recoveryURL) {
       if let payload = try? JSONDecoder().decode(RecoveryFileDTO.self, from: recoveryData) {
-        if
-          let textB64 = payload.recovered?.textB64,
-          let data = Data(base64Encoded: textB64),
-          let decoded = String(data: data, encoding: .utf8),
-          !decoded.isEmpty
-        {
+        // This site already validated correctly; it is now the shared predicate
+        // so the manifest, the compactor and this list cannot drift apart (#172).
+        if let decoded = RecoveredText.decode(fromRecoveryJSON: recoveryData) {
           text = decoded
           recovered = true
         }
         if let payloadError = payload.error, !payloadError.isEmpty {
           error = payloadError
         }
+        if let raw = payload.recovered?.failureCategory {
+          failureCategory = RecoveryFailureCategory(rawValue: raw) ?? .unknown
+        }
       }
+    }
+
+    if recovered {
+      failureCategory = nil
     }
 
     return .success(
@@ -142,7 +177,10 @@ public struct ArchiveHistoryReader {
         recovered: recovered,
         text: text,
         error: error,
-        archivePath: archiveDir.path
+        archivePath: archiveDir.path,
+        failureCategory: failureCategory,
+        compactionState: manifest.compactionState,
+        guid: manifest.guid
       )
     )
   }
@@ -162,8 +200,10 @@ private struct RecoveryFileDTO: Decodable {
 
 private struct RecoveredFileDTO: Decodable {
   let textB64: String?
+  let failureCategory: String?
 
   enum CodingKeys: String, CodingKey {
     case textB64 = "text_b64"
+    case failureCategory = "failure_category"
   }
 }

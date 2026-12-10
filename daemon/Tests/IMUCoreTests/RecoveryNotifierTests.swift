@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import XCTest
 @testable import IMUCore
 
@@ -40,6 +41,47 @@ final class RecoveryNotifierTests: XCTestCase {
 
     XCTAssertEqual(notification.title, "Message unsent (text not recoverable)")
     XCTAssertEqual(notification.body, "recover.sh exited 1")
+  }
+
+  func testFailureNotificationBodyUsesCategoryDisplayMessageAndHintWhenCategoryPresent() throws {
+    let archive = try makeArchive(
+      handle: "+15550001000",
+      recoveredText: nil,
+      recoveryError: "recover.sh exited 1",
+      failureCategory: .walCheckpointed
+    )
+    defer {
+      try? FileManager.default.removeItem(at: archive)
+    }
+
+    let notification = RecoveryNotificationBuilder(
+      config: NotificationConfig(previewChars: 200)
+    ).build(for: RecoveryComplete(archiveDir: archive, recovered: false))
+
+    let category = RecoveryFailureCategory.walCheckpointed
+    XCTAssertEqual(
+      notification.body,
+      "\(category.displayMessage) \(category.actionableHint!)"
+    )
+    XCTAssertFalse(notification.body.contains("recover.sh exited 1"))
+  }
+
+  func testFailureNotificationBodyUsesDisplayMessageAloneWhenNoActionableHint() throws {
+    let archive = try makeArchive(
+      handle: "+15550001000",
+      recoveredText: nil,
+      recoveryError: nil,
+      failureCategory: .unknown
+    )
+    defer {
+      try? FileManager.default.removeItem(at: archive)
+    }
+
+    let notification = RecoveryNotificationBuilder(
+      config: NotificationConfig(previewChars: 200)
+    ).build(for: RecoveryComplete(archiveDir: archive, recovered: false))
+
+    XCTAssertEqual(notification.body, RecoveryFailureCategory.unknown.displayMessage)
   }
 
   func testWebhookSignatureAndRequestHeaders() {
@@ -85,6 +127,38 @@ final class RecoveryNotifierTests: XCTestCase {
     XCTAssertEqual(delays, [0.5, 1.0, 2.0])
   }
 
+  func testUserNotificationPosterSkipsSilentlyWhenAuthorizationDenied() {
+    let probe = StubAuthorizationProbe(.denied)
+    let poster = UserNotificationPoster(authorizationProbe: probe)
+    let notification = RecoveryNotification(
+      title: "Message unsent",
+      body: "preview",
+      archiveURL: URL(fileURLWithPath: "/tmp/imu-test-archive"),
+      targetURL: URL(string: "imu://archive/tmp/imu-test-archive")!,
+      recoveryJSON: Data()
+    )
+
+    poster.post(notification)
+
+    XCTAssertEqual(probe.callCount, 1)
+  }
+
+  func testUserNotificationPosterSkipsSilentlyWhenAuthorizationNotDetermined() {
+    let probe = StubAuthorizationProbe(.notDetermined)
+    let poster = UserNotificationPoster(authorizationProbe: probe)
+    let notification = RecoveryNotification(
+      title: "Message unsent",
+      body: "preview",
+      archiveURL: URL(fileURLWithPath: "/tmp/imu-test-archive"),
+      targetURL: URL(string: "imu://archive/tmp/imu-test-archive")!,
+      recoveryJSON: Data()
+    )
+
+    poster.post(notification)
+
+    XCTAssertEqual(probe.callCount, 1)
+  }
+
   func testRecoveryNotifierPostsNativeNotificationAndWebhook() throws {
     let archive = try makeArchive(
       handle: "+15550001000",
@@ -126,25 +200,33 @@ final class RecoveryNotifierTests: XCTestCase {
     XCTAssertNotNil(postedRequests.first?.value(forHTTPHeaderField: "X-Imu-Signature"))
   }
 
-  private func makeArchive(handle: String, recoveredText: String?, recoveryError: String?) throws -> URL {
+  private func makeArchive(
+    handle: String,
+    recoveredText: String?,
+    recoveryError: String?,
+    failureCategory: RecoveryFailureCategory? = nil
+  ) throws -> URL {
     let archive = FileManager.default.temporaryDirectory
       .appendingPathComponent("imu-notifier-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
     let errorValue = recoveryError.map { $0 as Any } ?? NSNull()
     let textValue = recoveredText.map { Data($0.utf8).base64EncodedString() as Any } ?? NSNull()
 
+    var manifestRecovery: [String: Any] = ["error": errorValue]
+    if let failureCategory {
+      manifestRecovery["failure_category"] = failureCategory.rawValue
+    }
     let manifest: [String: Any] = [
       "handle": handle,
-      "recovery": [
-        "error": errorValue
-      ]
+      "recovery": manifestRecovery
     ]
     let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
     try manifestData.write(to: archive.appendingPathComponent("manifest.json", isDirectory: false))
 
-    let recovered: [String: Any] = [
-      "text_b64": textValue
-    ]
+    var recovered: [String: Any] = ["text_b64": textValue]
+    if let failureCategory {
+      recovered["failure_category"] = failureCategory.rawValue
+    }
     let recovery: [String: Any] = [
       "schema_version": 1,
       "recovered": recovered,
@@ -161,5 +243,67 @@ private final class RecordingPoster: NativeNotificationPosting {
 
   func post(_ notification: RecoveryNotification) {
     notifications.append(notification)
+  }
+}
+
+final class SystemNotificationAuthorizationProbeBundleGuardTests: XCTestCase {
+  // The XCTest runner host has no bundleIdentifier when invoked via
+  // `swift test`, so this exercises the same skip path the daemon hits in
+  // production. If the test ever runs under a bundled host (Xcode) the
+  // probe goes down the live UN path and the test should be skipped, not
+  // fail — that codepath is exercised by the StubAuthorizationProbe tests.
+  func testReturnsNotDeterminedWhenRunningWithoutAppBundle() throws {
+    try XCTSkipUnless(
+      Bundle.main.bundleIdentifier == nil,
+      "Probe bundle-guard test only meaningful when host has no bundleIdentifier"
+    )
+
+    let probe = SystemNotificationAuthorizationProbe()
+    let exp = expectation(description: "probe returns synchronously without UN call")
+    var observed: UNAuthorizationStatus?
+    probe.getAuthorizationStatus { status in
+      observed = status
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 1)
+
+    XCTAssertEqual(observed, .notDetermined)
+  }
+}
+
+private final class StubAuthorizationProbe: NotificationAuthorizationProbing {
+  let status: UNAuthorizationStatus
+  private(set) var callCount = 0
+
+  init(_ status: UNAuthorizationStatus) {
+    self.status = status
+  }
+
+  func getAuthorizationStatus(completion: @escaping (UNAuthorizationStatus) -> Void) {
+    callCount += 1
+    completion(status)
+  }
+}
+
+// MARK: - Webhook scheme allowlist (#144 / F-L3)
+
+extension RecoveryNotifierTests {
+  func testWebhookAllowsHTTPSAnywhere() {
+    XCTAssertTrue(RecoveryNotifier.isAllowedWebhookURL(URL(string: "https://example.com/imu")!))
+    XCTAssertTrue(RecoveryNotifier.isAllowedWebhookURL(URL(string: "HTTPS://EXAMPLE.COM/imu")!))
+  }
+
+  func testWebhookAllowsCleartextHTTPOnlyForLoopback() {
+    XCTAssertTrue(RecoveryNotifier.isAllowedWebhookURL(URL(string: "http://localhost:8080/hook")!))
+    XCTAssertTrue(RecoveryNotifier.isAllowedWebhookURL(URL(string: "http://127.0.0.1/hook")!))
+    XCTAssertFalse(
+      RecoveryNotifier.isAllowedWebhookURL(URL(string: "http://example.com/hook")!),
+      "recovered text must not leave the machine over cleartext http"
+    )
+  }
+
+  func testWebhookRejectsNonHTTPSchemes() {
+    XCTAssertFalse(RecoveryNotifier.isAllowedWebhookURL(URL(string: "ftp://example.com/x")!))
+    XCTAssertFalse(RecoveryNotifier.isAllowedWebhookURL(URL(string: "file:///tmp/x")!))
   }
 }

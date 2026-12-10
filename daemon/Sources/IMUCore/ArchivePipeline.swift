@@ -3,10 +3,39 @@ import Foundation
 public struct RecoveryComplete: Equatable {
   public let archiveDir: URL
   public let recovered: Bool
+  /// recover.sh's exit status; `nil` when it timed out or could not be launched.
+  public let exitCode: Int?
+  /// The final (post-reclassification) diagnosis; `nil` when recovered.
+  public let failureCategory: RecoveryFailureCategory?
 
-  public init(archiveDir: URL, recovered: Bool) {
+  public init(
+    archiveDir: URL,
+    recovered: Bool,
+    exitCode: Int? = nil,
+    failureCategory: RecoveryFailureCategory? = nil
+  ) {
     self.archiveDir = archiveDir
     self.recovered = recovered
+    self.exitCode = exitCode
+    self.failureCategory = failureCategory
+  }
+
+  /// Diagnoses that describe the WAL itself, not a fault in the run. Retrying
+  /// them cannot change the answer — the frame is already gone or never came —
+  /// so a clean exit with one of these retires the event (see `markTerminal`).
+  public static let terminalFailureCategories: Set<RecoveryFailureCategory> = [
+    .walCheckpointed, .walBufferMiss, .notInLocalWAL, .predatesMonitoring, .attachmentOnly,
+    .unknownHandle,
+  ]
+
+  /// True when recover.sh exited 0 without text but with a specific diagnosis.
+  /// `script_error`, `unknown`, a timeout, a launch failure or a non-zero exit
+  /// stay retryable.
+  public var isTerminalDiagnosis: Bool {
+    guard !recovered, exitCode == 0, let failureCategory else {
+      return false
+    }
+    return Self.terminalFailureCategories.contains(failureCategory)
   }
 }
 
@@ -15,35 +44,87 @@ public struct ArchivePipeline {
   public let archivesDir: URL
   public let recoverScriptURL: URL
   public let retentionLimit: Int
+  /// Wall-clock budget for a single `recover.sh` run before it is terminated.
+  public let recoveryTimeout: TimeInterval
+  /// Grace period after SIGTERM (and after SIGKILL) before we stop waiting.
+  public let terminationGrace: TimeInterval
+  /// Per-stream cap on captured subprocess output, in bytes.
+  public let outputByteCap: Int
+
+  /// Rolling WAL buffer, copied into each archive BEFORE recover.sh runs.
+  ///
+  /// This lives here rather than at the call site because that is exactly how
+  /// #169 happened: the daemon copied the buffer in after `archive()` returned,
+  /// so `recover.sh`'s `[[ -d "$WORK/wal-history" ]]` guard had already failed
+  /// and the whole #67/#68 fallback silently never ran. Owning the ordering
+  /// makes it un-gettable-wrong.
+  public let walSnapshotter: WALSnapshotter?
+
+  /// Below this much free space on the archives volume the chat.db clone is
+  /// skipped (`snapshot_skipped_reason = "low_disk"`) and recover.sh runs in
+  /// `--wal-only` mode against the WAL + wal-history copies. `0` disables.
+  public let minFreeDiskBytes: Int64
+  /// Free bytes on the volume holding the given URL; `nil` when unknown (an
+  /// unknown answer never skips the snapshot). Injectable for tests.
+  public let freeSpaceProbe: (URL) -> Int64?
 
   private let fileManager: FileManager
+
+  public static let defaultMinFreeDiskBytes: Int64 = 5 * 1_000_000_000
 
   public init(
     liveMessagesDir: URL = defaultMessagesDirURL(),
     archivesDir: URL,
     recoverScriptURL: URL = defaultRecoverScriptURL(),
     retentionLimit: Int = 100,
+    recoveryTimeout: TimeInterval = 120,
+    terminationGrace: TimeInterval = 5,
+    outputByteCap: Int = 4 * 1024 * 1024,
+    walSnapshotter: WALSnapshotter? = nil,
+    minFreeDiskBytes: Int64 = ArchivePipeline.defaultMinFreeDiskBytes,
+    freeSpaceProbe: @escaping (URL) -> Int64? = ArchivePipeline.volumeAvailableCapacity,
     fileManager: FileManager = .default
   ) {
     self.liveMessagesDir = liveMessagesDir
     self.archivesDir = archivesDir
     self.recoverScriptURL = recoverScriptURL
     self.retentionLimit = retentionLimit
+    self.recoveryTimeout = recoveryTimeout
+    self.terminationGrace = terminationGrace
+    self.outputByteCap = outputByteCap
+    self.walSnapshotter = walSnapshotter
+    self.minFreeDiskBytes = minFreeDiskBytes
+    self.freeSpaceProbe = freeSpaceProbe
     self.fileManager = fileManager
+  }
+
+  public static func volumeAvailableCapacity(for url: URL) -> Int64? {
+    let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+    return values?.volumeAvailableCapacityForImportantUsage
   }
 
   public func archive(event: RetractionDetected, detectedAt: Date = Date()) throws -> RecoveryComplete {
     try ensurePrivateDirectory(archivesDir)
 
-    let archiveDir = archivesDir
+    // A retry for the same guid reuses the first attempt's directory. Each
+    // attempt used to mint a new timestamped dir with its own full chat.db
+    // clone: two unsends with a checkpointed WAL left six 1.1 GB archives.
+    let existing = existingArchive(forGUID: event.guid)
+    let archiveDir = existing?.dir ?? archivesDir
       .appendingPathComponent(Self.archiveDirectoryName(date: detectedAt, rowid: event.rowid), isDirectory: true)
     try ensurePrivateDirectory(archiveDir)
+    if existing != nil {
+      try preservePriorWALCopy(in: archiveDir)
+    }
 
+    let lowDisk = isLowOnDisk()
     let snapshotStartedAt = Date()
-    let snapFiles = try snapshotChatDBFamily(to: archiveDir)
+    let snapFiles = try snapshotChatDBFamily(to: archiveDir, skipChatDB: lowDisk)
     let snapshotFinishedAt = Date()
     var manifest = ArchiveManifest(
-      detectedAt: isoString(detectedAt),
+      // The first attempt's detection time, so the manifest keeps agreeing
+      // with the directory name the GUI and ArchiveHistoryReader parse.
+      detectedAt: existing?.manifest.detectedAt ?? isoString(detectedAt),
       rowid: event.rowid,
       guid: event.guid,
       handle: event.handle,
@@ -51,16 +132,110 @@ public struct ArchivePipeline {
       snapshotStartedAt: isoString(snapshotStartedAt),
       snapshotFinishedAt: isoString(snapshotFinishedAt),
       snapFiles: snapFiles,
-      recovery: nil
+      readReceipt: event.readContext,
+      recovery: nil,
+      snapshotSkippedReason: lowDisk ? ArchiveManifest.snapshotSkippedLowDisk : nil
     )
     try writeManifest(manifest, to: archiveDir)
 
-    let recovery = runRecovery(event: event, archiveDir: archiveDir)
+    // BEFORE runRecovery, not after: recover.sh scans `$WORK/wal-history` during
+    // its run, so a copy that lands afterwards is invisible to it (#169). Best
+    // effort — a failure here must not cost us the archive or the live-WAL
+    // recovery attempt, which is the path that worked even while this was broken.
+    copyWALHistory(into: archiveDir)
+
+    let recovery = runRecovery(event: event, archiveDir: archiveDir, walOnly: lowDisk)
     manifest.recovery = recovery.manifest
     try writeManifest(manifest, to: archiveDir)
     try pruneArchives()
 
-    return RecoveryComplete(archiveDir: archiveDir, recovered: recovery.manifest.recovered)
+    return RecoveryComplete(
+      archiveDir: archiveDir,
+      recovered: recovery.manifest.recovered,
+      exitCode: recovery.manifest.exitCode,
+      failureCategory: recovery.manifest.failureCategory
+    )
+  }
+
+  /// The archive an earlier, unrecovered attempt for `guid` left behind. A
+  /// recovered archive is never reused: re-archiving into it would overwrite
+  /// recovery.json, the only durable copy of the text once the WAL moves on.
+  func existingArchive(forGUID guid: String) -> (dir: URL, manifest: ArchiveManifest)? {
+    guard let urls = try? fileManager.contentsOfDirectory(
+      at: archivesDir,
+      includingPropertiesForKeys: [.isDirectoryKey],
+      options: [.skipsHiddenFiles]
+    ) else {
+      return nil
+    }
+    let decoder = JSONDecoder()
+    for url in urls.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+      let manifestURL = url.appendingPathComponent("manifest.json", isDirectory: false)
+      guard
+        let data = try? Data(contentsOf: manifestURL),
+        let manifest = try? decoder.decode(ArchiveManifest.self, from: data),
+        manifest.guid == guid
+      else {
+        continue
+      }
+      if manifest.recovery?.recovered == true {
+        return nil
+      }
+      let recoveryURL = url.appendingPathComponent("recovery.json", isDirectory: false)
+      if let recoveryData = try? Data(contentsOf: recoveryURL),
+         RecoveredText.isPresent(inRecoveryJSON: recoveryData) {
+        return nil
+      }
+      return (url, manifest)
+    }
+    return nil
+  }
+
+  /// Prefix for earlier attempts' WAL copies kept under `wal-history/`.
+  public static let priorAttemptWALPrefix = "attempt-"
+
+  /// Move the previous attempt's chat.db-wal copy into `wal-history/` before a
+  /// retry re-clones the live WAL over it. That first copy was taken seconds
+  /// after the unsend, before Messages checkpointed, so it is the evidence most
+  /// likely to still hold the frame. In `wal-history/` recover.sh scans it on
+  /// every later attempt, and `slim` keeps it.
+  private func preservePriorWALCopy(in archiveDir: URL) throws {
+    let wal = archiveDir.appendingPathComponent("chat.db-wal", isDirectory: false)
+    guard
+      let attrs = try? fileManager.attributesOfItem(atPath: wal.path),
+      let size = attrs[.size] as? NSNumber,
+      size.int64Value > 0
+    else {
+      return
+    }
+    let history = archiveDir.appendingPathComponent("wal-history", isDirectory: true)
+    try ensurePrivateDirectory(history)
+    let existingNames = Set((try? fileManager.contentsOfDirectory(atPath: history.path)) ?? [])
+    var attempt = 1
+    var name = "\(Self.priorAttemptWALPrefix)\(attempt).chat.db-wal"
+    while existingNames.contains(name) {
+      attempt += 1
+      name = "\(Self.priorAttemptWALPrefix)\(attempt).chat.db-wal"
+    }
+    try fileManager.moveItem(at: wal, to: history.appendingPathComponent(name, isDirectory: false))
+  }
+
+  private func isLowOnDisk() -> Bool {
+    guard minFreeDiskBytes > 0, let free = freeSpaceProbe(archivesDir) else {
+      return false
+    }
+    return free < minFreeDiskBytes
+  }
+
+  private func copyWALHistory(into archiveDir: URL) {
+    guard let walSnapshotter else { return }
+    let destination = archiveDir.appendingPathComponent("wal-history", isDirectory: true)
+    do {
+      try walSnapshotter.archiveTo(destination)
+    } catch {
+      // Swallowed deliberately: the buffer is an enhancement to recovery, not a
+      // precondition for archiving the event.
+    }
   }
 
   public func pruneArchives() throws {
@@ -87,12 +262,26 @@ public struct ArchivePipeline {
     "\(compactTimestamp(date))-\(rowid)"
   }
 
-  private func snapshotChatDBFamily(to archiveDir: URL) throws -> [String: ArchiveSnapFile] {
+  private func snapshotChatDBFamily(
+    to archiveDir: URL,
+    skipChatDB: Bool
+  ) throws -> [String: ArchiveSnapFile] {
     var files: [String: ArchiveSnapFile] = [:]
 
     for name in ["chat.db", "chat.db-wal", "chat.db-shm"] {
       let source = liveMessagesDir.appendingPathComponent(name, isDirectory: false)
       let destination = archiveDir.appendingPathComponent(name, isDirectory: false)
+      if skipChatDB, name == "chat.db" {
+        // Drop a previous attempt's copy too: recover.sh --wal-only ignores it,
+        // and on a nearly full disk the space matters more.
+        if fileManager.fileExists(atPath: destination.path) {
+          try? fileManager.removeItem(at: destination)
+        }
+        files[name] = ArchiveSnapFile(
+          present: false, size: nil, mtime: nil, sourceMtime: nil, archiveMtime: nil
+        )
+        continue
+      }
       guard fileManager.fileExists(atPath: source.path) else {
         files[name] = ArchiveSnapFile(
           present: false,
@@ -108,7 +297,18 @@ public struct ArchivePipeline {
       if fileManager.fileExists(atPath: destination.path) {
         try fileManager.removeItem(at: destination)
       }
-      try fileManager.copyItem(at: source, to: destination)
+      switch ArchiveCloner.clone(from: source, to: destination) {
+      case .cloned:
+        break
+      case .unsupported:
+        try fileManager.copyItem(at: source, to: destination)
+      case .failed(let err):
+        throw NSError(
+          domain: NSPOSIXErrorDomain,
+          code: Int(err),
+          userInfo: [NSLocalizedDescriptionKey: "clonefile(\(name)) failed: errno=\(err)"]
+        )
+      }
       try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
       let archiveMtime = fileMtime(destination)
 
@@ -124,28 +324,35 @@ public struct ArchivePipeline {
     return files
   }
 
-  private func runRecovery(event: RetractionDetected, archiveDir: URL) -> RecoveryRun {
+  private func runRecovery(event: RetractionDetected, archiveDir: URL, walOnly: Bool) -> RecoveryRun {
     let startedAt = Date()
     let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
     let stderrURL = archiveDir.appendingPathComponent("recovery.stderr.txt", isDirectory: false)
-    let process = Process()
-    let stdout = Pipe()
-    let stderr = Pipe()
-    process.executableURL = recoverScriptURL
-    process.arguments = [
+
+    // Drains stdout/stderr concurrently with the wait (no pipe deadlock) and
+    // enforces a bounded timeout with SIGTERM → grace → SIGKILL escalation.
+    let runner = BoundedProcessRunner(
+      timeout: recoveryTimeout,
+      terminationGrace: terminationGrace,
+      outputByteCap: outputByteCap
+    )
+    var arguments = [
       "--handle", event.handle,
       "--rowid", String(event.rowid),
       "--json",
       "--work", archiveDir.path
     ]
-    process.standardOutput = stdout
-    process.standardError = stderr
+    if walOnly {
+      // Without --wal-only, recover.sh would see no chat.db in the work dir and
+      // take its own full (non-clone) copy of the live database — the exact
+      // cost the low-disk guard exists to avoid.
+      arguments += ["--wal-only", "--guid", event.guid]
+    }
+    let result = runner.run(executableURL: recoverScriptURL, arguments: arguments)
 
-    do {
-      try process.run()
-      process.waitUntilExit()
-    } catch {
-      let diagnostic = recoveryDiagnosticJSON(exitCode: nil, error: error.localizedDescription)
+    switch result.outcome {
+    case let .launchFailed(message):
+      let diagnostic = recoveryDiagnosticJSON(exitCode: nil, error: message)
       try? diagnostic.write(to: recoveryURL, options: .atomic)
       return RecoveryRun(
         manifest: ArchiveRecovery(
@@ -153,36 +360,100 @@ public struct ArchivePipeline {
           finishedAt: isoString(Date()),
           exitCode: nil,
           recovered: false,
-          error: error.localizedDescription
+          error: message,
+          failureCategory: .scriptError
+        )
+      )
+
+    case .timedOut:
+      persistStderr(result, to: stderrURL)
+      let message = "recover.sh timed out after \(Int(recoveryTimeout))s and was terminated"
+      let diagnostic = recoveryDiagnosticJSON(exitCode: nil, error: message)
+      try? diagnostic.write(to: recoveryURL, options: .atomic)
+      return RecoveryRun(
+        manifest: ArchiveRecovery(
+          startedAt: isoString(startedAt),
+          finishedAt: isoString(Date()),
+          exitCode: nil,
+          recovered: false,
+          error: message,
+          failureCategory: .scriptError
+        )
+      )
+
+    case let .exited(code):
+      persistStderr(result, to: stderrURL)
+      let outputData: Data
+      if result.stdout.isEmpty {
+        outputData = recoveryDiagnosticJSON(
+          exitCode: Int(code),
+          error: String(data: result.stderr, encoding: .utf8) ?? "recover.sh produced no JSON"
+        )
+      } else {
+        outputData = result.stdout
+      }
+      let recovered = recoveryJSONHasText(outputData)
+      var failureCategory = recovered ? nil : recoveryJSONFailureCategory(outputData)
+      // For a retraction preceding this fresh-state launch's monitoring start we
+      // know we were not tracking it, so "wal_checkpointed" is the wrong story.
+      // Outside that case we cannot tell — the daemon may have been down — so
+      // wal_checkpointed stays as the honest default rather than being widened. Reclassify ONLY that (and its
+      // buffer-checked refinement, wal_buffer_miss) and the no-diagnosis case: every other category
+      // is a specific finding that survives on its own merits — `script_error` is a
+      // real defect, `not_in_local_wal` means the retract never reached this device
+      // at all (typical of a remote group-chat retraction), `unknown_handle` and
+      // `attachment_only` are likewise independent of when we started watching
+      // (issue #160).
+      // Gate on the RAW string, not the mapped enum: an unrecognized category
+      // from a newer recover.sh also maps to `.unknown`, and silently converting
+      // a future diagnosis into "predates monitoring" would erase information we
+      // simply don't understand yet.
+      let rawCategory = recoveryJSONRawFailureCategory(outputData)
+      var didReclassify = false
+      if event.precedesMonitoring,
+         failureCategory != nil,
+         rawCategory == RecoveryFailureCategory.walCheckpointed.rawValue
+           || rawCategory == RecoveryFailureCategory.walBufferMiss.rawValue
+           || rawCategory == RecoveryFailureCategory.unknown.rawValue {
+        failureCategory = .predatesMonitoring
+        didReclassify = true
+      }
+
+      // Write recovery.json AFTER reclassifying, with the final category patched
+      // in. Every consumer — ArchiveHistoryReader, RecoveryNotifier (including the
+      // webhook payload) and the GUI's RecoveryDetailLoader — prefers
+      // recovery.json's category over the manifest's, so leaving the raw value
+      // here would have made predates_monitoring invisible everywhere the user
+      // actually looks (issue #160).
+      // Rewrite ONLY when we actually reclassified. Patching unconditionally would
+      // flatten an unrecognized raw value to the enum's `.unknown`, destroying a
+      // future recover.sh's diagnosis on its way through an older daemon.
+      let finalOutput = didReclassify
+        ? rewriteFailureCategory(in: outputData, to: .predatesMonitoring)
+        : outputData
+      try? finalOutput.write(to: recoveryURL, options: .atomic)
+      return RecoveryRun(
+        manifest: ArchiveRecovery(
+          startedAt: isoString(startedAt),
+          finishedAt: isoString(Date()),
+          exitCode: Int(code),
+          recovered: recovered,
+          error: code == 0 ? nil : "recover.sh exited \(code)",
+          failureCategory: failureCategory
         )
       )
     }
+  }
 
-    let stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
-    let stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
-    try? stderrData.write(to: stderrURL, options: .atomic)
-
-    let outputData: Data
-    if stdoutData.isEmpty {
-      outputData = recoveryDiagnosticJSON(
-        exitCode: Int(process.terminationStatus),
-        error: String(data: stderrData, encoding: .utf8) ?? "recover.sh produced no JSON"
-      )
-    } else {
-      outputData = stdoutData
+  /// Persists captured stderr for diagnostics, appending a marker if the byte
+  /// cap truncated it. The archive directory is private (0700), so this stays
+  /// local — no subprocess output is ever emitted to CI logs.
+  private func persistStderr(_ result: BoundedProcessRunner.Result, to url: URL) {
+    var data = result.stderr
+    if result.stderrTruncated {
+      data.append(Data("\n[imu: stderr truncated at \(outputByteCap) bytes]\n".utf8))
     }
-    try? outputData.write(to: recoveryURL, options: .atomic)
-
-    let recovered = recoveryJSONHasText(outputData)
-    return RecoveryRun(
-      manifest: ArchiveRecovery(
-        startedAt: isoString(startedAt),
-        finishedAt: isoString(Date()),
-        exitCode: Int(process.terminationStatus),
-        recovered: recovered,
-        error: process.terminationStatus == 0 ? nil : "recover.sh exited \(process.terminationStatus)"
-      )
-    )
+    try? data.write(to: url, options: .atomic)
   }
 
   private func writeManifest(_ manifest: ArchiveManifest, to archiveDir: URL) throws {
@@ -239,7 +510,17 @@ public struct ArchiveManifest: Codable, Equatable {
   public let snapshotStartedAt: String
   public let snapshotFinishedAt: String
   public let snapFiles: [String: ArchiveSnapFile]
+  /// Receipt state read off the retracted row. `nil` on archives written
+  /// before this was recorded, and on databases whose `message` table lacks
+  /// the receipt columns — in both cases "unknown", never "not read".
+  public let readReceipt: RetractionReadContext?
   public var recovery: ArchiveRecovery?
+  public var compactionState: String?
+  public var compactedAt: String?
+  /// Why the chat.db clone was not taken (`"low_disk"`); `nil` when it was.
+  public var snapshotSkippedReason: String?
+
+  public static let snapshotSkippedLowDisk = "low_disk"
 
   enum CodingKeys: String, CodingKey {
     case detectedAt = "detected_at"
@@ -250,7 +531,11 @@ public struct ArchiveManifest: Codable, Equatable {
     case snapshotStartedAt = "snapshot_started_at"
     case snapshotFinishedAt = "snapshot_finished_at"
     case snapFiles = "snap_files"
+    case readReceipt = "read_receipt"
     case recovery
+    case compactionState = "compaction_state"
+    case compactedAt = "compacted_at"
+    case snapshotSkippedReason = "snapshot_skipped_reason"
   }
 
   public init(
@@ -262,7 +547,11 @@ public struct ArchiveManifest: Codable, Equatable {
     snapshotStartedAt: String,
     snapshotFinishedAt: String,
     snapFiles: [String: ArchiveSnapFile],
-    recovery: ArchiveRecovery?
+    readReceipt: RetractionReadContext? = nil,
+    recovery: ArchiveRecovery?,
+    compactionState: String? = nil,
+    compactedAt: String? = nil,
+    snapshotSkippedReason: String? = nil
   ) {
     self.detectedAt = detectedAt
     self.rowid = rowid
@@ -272,7 +561,34 @@ public struct ArchiveManifest: Codable, Equatable {
     self.snapshotStartedAt = snapshotStartedAt
     self.snapshotFinishedAt = snapshotFinishedAt
     self.snapFiles = snapFiles
+    self.readReceipt = readReceipt
     self.recovery = recovery
+    self.compactionState = compactionState
+    self.compactedAt = compactedAt
+    self.snapshotSkippedReason = snapshotSkippedReason
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.detectedAt = try container.decode(String.self, forKey: .detectedAt)
+    self.rowid = try container.decode(Int64.self, forKey: .rowid)
+    self.guid = try container.decode(String.self, forKey: .guid)
+    self.handle = try container.decode(String.self, forKey: .handle)
+    self.editedAt = try container.decode(Int64.self, forKey: .editedAt)
+    self.snapshotStartedAt = try container.decode(String.self, forKey: .snapshotStartedAt)
+    self.snapshotFinishedAt = try container.decode(String.self, forKey: .snapshotFinishedAt)
+    self.snapFiles = try container.decode([String: ArchiveSnapFile].self, forKey: .snapFiles)
+    // decodeIfPresent, not decode: every archive written before this field
+    // existed must keep loading.
+    self.readReceipt = try container.decodeIfPresent(
+      RetractionReadContext.self, forKey: .readReceipt
+    )
+    self.recovery = try container.decodeIfPresent(ArchiveRecovery.self, forKey: .recovery)
+    self.compactionState = try container.decodeIfPresent(String.self, forKey: .compactionState)
+    self.compactedAt = try container.decodeIfPresent(String.self, forKey: .compactedAt)
+    self.snapshotSkippedReason = try container.decodeIfPresent(
+      String.self, forKey: .snapshotSkippedReason
+    )
   }
 }
 
@@ -312,6 +628,7 @@ public struct ArchiveRecovery: Codable, Equatable {
   public let exitCode: Int?
   public let recovered: Bool
   public let error: String?
+  public let failureCategory: RecoveryFailureCategory?
 
   enum CodingKeys: String, CodingKey {
     case startedAt = "started_at"
@@ -319,6 +636,7 @@ public struct ArchiveRecovery: Codable, Equatable {
     case exitCode = "exit_code"
     case recovered
     case error
+    case failureCategory = "failure_category"
   }
 
   public init(
@@ -326,27 +644,49 @@ public struct ArchiveRecovery: Codable, Equatable {
     finishedAt: String,
     exitCode: Int?,
     recovered: Bool,
-    error: String?
+    error: String?,
+    failureCategory: RecoveryFailureCategory? = nil
   ) {
     self.startedAt = startedAt
     self.finishedAt = finishedAt
     self.exitCode = exitCode
     self.recovered = recovered
     self.error = error
+    self.failureCategory = failureCategory
   }
 }
 
 private func recoveryJSONHasText(_ data: Data) -> Bool {
+  // Was `!text.isEmpty` on the raw Base64 string, which reported undecodable
+  // garbage as a successful recovery — success notification, retry button
+  // hidden, nothing readable in the archive (#172).
+  RecoveredText.isPresent(inRecoveryJSON: data)
+}
+
+/// The `failure_category` string exactly as recover.sh wrote it, before it is
+/// mapped onto the enum (which collapses anything unrecognized to `.unknown`).
+func recoveryJSONRawFailureCategory(_ data: Data) -> String? {
+  guard
+    let object = try? JSONSerialization.jsonObject(with: data),
+    let payload = object as? [String: Any],
+    let recovered = payload["recovered"] as? [String: Any]
+  else {
+    return nil
+  }
+  return recovered["failure_category"] as? String
+}
+
+func recoveryJSONFailureCategory(_ data: Data) -> RecoveryFailureCategory? {
   guard
     let object = try? JSONSerialization.jsonObject(with: data),
     let payload = object as? [String: Any],
     let recovered = payload["recovered"] as? [String: Any],
-    let text = recovered["text_b64"] as? String
+    let raw = recovered["failure_category"] as? String
   else {
-    return false
+    return nil
   }
 
-  return !text.isEmpty
+  return RecoveryFailureCategory(rawValue: raw) ?? .unknown
 }
 
 private func recoveryDiagnosticJSON(exitCode: Int?, error: String) -> Data {
@@ -356,7 +696,8 @@ private func recoveryDiagnosticJSON(exitCode: Int?, error: String) -> Data {
       "text_b64": NSNull(),
       "length": NSNull(),
       "source": NSNull(),
-      "wal_offset": NSNull()
+      "wal_offset": NSNull(),
+      "failure_category": RecoveryFailureCategory.scriptError.rawValue
     ],
     "error": error
   ]
@@ -420,4 +761,23 @@ public func defaultRecoverScriptURL() -> URL {
   }
 
   return cwdCandidate
+}
+
+
+/// Replace `recovered.failure_category` in a recover.sh JSON payload, preserving
+/// every other field. Returns the input unchanged if it isn't the shape we expect —
+/// a malformed payload is the recovery script's problem to report, not ours to mangle.
+private func rewriteFailureCategory(in data: Data, to category: RecoveryFailureCategory) -> Data {
+  guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+    return data
+  }
+  var recovered = (object["recovered"] as? [String: Any]) ?? [:]
+  recovered["failure_category"] = category.rawValue
+  object["recovered"] = recovered
+  guard let rewritten = try? JSONSerialization.data(
+    withJSONObject: object, options: [.prettyPrinted, .sortedKeys]
+  ) else {
+    return data
+  }
+  return rewritten
 }

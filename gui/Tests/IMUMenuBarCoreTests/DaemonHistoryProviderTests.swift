@@ -64,7 +64,7 @@ final class DaemonHistoryProviderTests: XCTestCase {
     let provider = DaemonHistoryProvider(client: client)
 
     let summary = provider.recentRecoveries(limit: 1).first
-    XCTAssertEqual(summary?.title, "(text not recoverable)")
+    XCTAssertEqual(summary?.title, "Not recoverable — cause unknown")
   }
 
   func testReturnsEmptyWhenClientReturnsEmpty() {
@@ -94,5 +94,9 @@ private final class StubControlClient: DaemonControlClienting {
 
   func delete(id _: String) -> Bool {
     false
+  }
+
+  func compact(id _: String, force _: Bool) -> CompactResult {
+    CompactResult(ok: false, errorMessage: "stub")
   }
 }

@@ -4,19 +4,49 @@ public struct DaemonConfig: Equatable {
   public var logLevel: String
   public var dataDir: String
   public var archiveRetention: Int
+  /// How far back a FRESH install looks for retractions, in seconds. Default 300
+  /// (see `RetractionDetector.defaultMonitoringGraceWindow`).
+  ///
+  /// `0` means "only retractions from this moment on". A value larger than the
+  /// age of the database restores the pre-#160 behaviour of scanning all history
+  /// — available deliberately for anyone who wants a one-off backfill, but never
+  /// the default: on a real 412k-message database that produced 243 archives in
+  /// 111 seconds and recovered nothing. Ignored once a state file exists.
+  public var monitoringGraceSeconds: Int
+  /// Keep the full chat.db clone in archives that recovered nothing. Default
+  /// `false`: once recovery has finished without text, the daemon deletes the
+  /// archive's chat.db and chat.db-shm (`compaction_state = "slimmed"`) and
+  /// keeps chat.db-wal, wal-history/ and the reports.
+  public var keepFailedSnapshots: Bool
+  /// Compact an archive once its text is recovered. Default `true`: the daemon
+  /// deletes the chat.db family, wal-history/ and scan intermediates and keeps
+  /// manifest.json, recovery.json, recovery.stderr.txt and report.txt
+  /// (`compaction_state = "compacted"`).
+  public var autoCompactRecovered: Bool
+  /// Below this many GB (10^9 bytes) free on the archives volume, the daemon
+  /// skips the chat.db clone and runs recover.sh in WAL-only mode. `0` disables.
+  public var minFreeDiskGB: Int
   public var notifications: NotificationConfig
   public var experimental: ExperimentalConfig
 
   public init(
     logLevel: String = "info",
     dataDir: String = "~/Library/Application Support/imessage-unsent",
-    archiveRetention: Int = 100,
+    archiveRetention: Int = 25,
+    monitoringGraceSeconds: Int = 300,
+    keepFailedSnapshots: Bool = false,
+    autoCompactRecovered: Bool = true,
+    minFreeDiskGB: Int = 5,
     notifications: NotificationConfig = NotificationConfig(),
     experimental: ExperimentalConfig = ExperimentalConfig()
   ) {
     self.logLevel = logLevel
     self.dataDir = dataDir
     self.archiveRetention = archiveRetention
+    self.monitoringGraceSeconds = monitoringGraceSeconds
+    self.keepFailedSnapshots = keepFailedSnapshots
+    self.autoCompactRecovered = autoCompactRecovered
+    self.minFreeDiskGB = minFreeDiskGB
     self.notifications = notifications
     self.experimental = experimental
   }
@@ -95,6 +125,9 @@ public struct ConfigStore {
     )
     let text = Self.serialize(config)
     try text.write(to: url, atomically: true, encoding: .utf8)
+    // Carries webhook_signing_secret in plaintext; owner-only, re-applied on
+    // every save because atomic writes replace the inode (#144).
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
   }
 
   /// Returns the canonical TOML representation of `config`. The output round-
@@ -107,6 +140,10 @@ public struct ConfigStore {
     lines.append("log_level = \(quote(config.logLevel))")
     lines.append("data_dir = \(quote(config.dataDir))")
     lines.append("archive_retention = \(config.archiveRetention)")
+    lines.append("monitoring_grace_seconds = \(config.monitoringGraceSeconds)")
+    lines.append("keep_failed_snapshots = \(config.keepFailedSnapshots)")
+    lines.append("auto_compact_recovered = \(config.autoCompactRecovered)")
+    lines.append("min_free_disk_gb = \(config.minFreeDiskGB)")
     lines.append("")
     lines.append("[notifications]")
     lines.append("show = \(config.notifications.show)")
@@ -147,12 +184,39 @@ public struct ConfigStore {
     return escaped
   }
 
+
+  /// Strips a trailing comment — only a `#` OUTSIDE a quoted string starts a
+  /// comment. Splitting on the first raw `#` truncated quoted values
+  /// ("abc#def" parsed back as `"abc`), corrupting saved signing secrets and
+  /// URLs and breaking the parse(serialize(c)) == c contract (#144).
+  private static func stripComment(_ line: Substring) -> String {
+    var inQuotes = false
+    var escaped = false
+    for (index, character) in zip(line.indices, line) {
+      if escaped {
+        escaped = false
+        continue
+      }
+      switch character {
+      case "\\" where inQuotes:
+        escaped = true
+      case "\"":
+        inQuotes.toggle()
+      case "#" where !inQuotes:
+        return String(line[..<index])
+      default:
+        break
+      }
+    }
+    return String(line)
+  }
+
   public static func parse(_ text: String) -> DaemonConfig {
     var config = DaemonConfig()
     var section = ""
 
     for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-      let uncommented = rawLine.split(separator: "#", maxSplits: 1).first.map(String.init) ?? ""
+      let uncommented = stripComment(rawLine)
       let line = uncommented.trimmingCharacters(in: .whitespaces)
       guard !line.isEmpty else {
         continue
@@ -185,9 +249,27 @@ public struct ConfigStore {
         config.logLevel = parseString(parts[1])
       case "data_dir":
         config.dataDir = parseString(parts[1])
+      case "monitoring_grace_seconds":
+        if let value = Int(parseString(parts[1])), value >= 0 {
+          config.monitoringGraceSeconds = value
+        }
       case "archive_retention":
         if let value = Int(parseString(parts[1])) {
           config.archiveRetention = value
+        }
+      case "keep_failed_snapshots":
+        if let value = parseBool(parts[1]) {
+          config.keepFailedSnapshots = value
+        }
+      case "auto_compact_recovered":
+        if let value = parseBool(parts[1]) {
+          config.autoCompactRecovered = value
+        }
+      case "min_free_disk_gb":
+        // Clamped like monitoring_grace_seconds: a negative value is a typo,
+        // and an absurd one must not overflow the byte conversion.
+        if let value = Int(parseString(parts[1])), value >= 0 {
+          config.minFreeDiskGB = min(value, 1_000_000)
         }
       default:
         continue
