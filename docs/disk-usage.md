@@ -88,8 +88,9 @@ After every archive the daemon prunes the `archives/` folder in three passes:
 3. **Bytes.** While the archives together occupy more than `archive_max_bytes`
    (default 5 GiB, `5368709120`), archives still holding a full `chat.db` clone
    (64 MiB or more) are deleted oldest first; only if that is not enough are
-   the small, compacted ones deleted, again oldest first. `0` turns the byte cap
-   off.
+   the small, compacted ones deleted, again oldest first, and only when deleting
+   them can bring the total under the cap. If the protected archives alone are
+   over it, the compacted ones are all kept. `0` turns the byte cap off.
 
 The archive the daemon has just written is never removed by any pass, and the
 newest archive is never removed by the age or byte caps.

@@ -48,9 +48,14 @@ final class ArchivePruneCapsTests: XCTestCase {
   }
 
   func testByteCapNeverDeletesTheNewestArchive() throws {
-    let names = ["2026-05-01T000000Z-1", "2026-05-04T000000Z-4"]
-    try names.forEach(makeArchive)
-    let pipeline = makePipeline(maxBytes: 10, sizes: Dictionary(uniqueKeysWithValues: names.map { ($0, 100) }))
+    // The older archive is a full clone, so the cap removes it even though the
+    // newest alone stays over the cap (a compacted one would be kept; see D3).
+    let sizes: [String: Int64] = [
+      "2026-05-01T000000Z-1": ArchivePipeline.fullCloneMinBytes,
+      "2026-05-04T000000Z-4": 100,
+    ]
+    try sizes.keys.forEach(makeArchive)
+    let pipeline = makePipeline(maxBytes: 10, sizes: sizes)
 
     try pipeline.pruneArchives()
 

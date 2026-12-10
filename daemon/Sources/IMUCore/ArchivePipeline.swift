@@ -291,7 +291,9 @@ public struct ArchivePipeline {
   /// The byte cap removes archives still holding a full clone before any smaller
   /// one, oldest first within each group. A compacted archive is the only copy of
   /// its recovered text and frees next to nothing, so it goes only when deleting
-  /// every unprotected clone still leaves the total over the cap.
+  /// every unprotected clone still leaves the total over the cap, and only when
+  /// deleting them can bring the total under it (protected archives still count,
+  /// so a protected clone alone over the cap leaves every compacted archive).
   public func pruneArchives(protecting: URL? = nil) throws {
     guard fileManager.fileExists(atPath: archivesDir.path) else {
       return
@@ -344,6 +346,15 @@ public struct ArchivePipeline {
       // first. Protected archives stay and keep counting towards `total`.
       var removed = Set<Int>()
       for clonesOnly in [true, false] {
+        if !clonesOnly {
+          // A compacted archive is the only copy of its recovered text. Delete
+          // them only if that can actually meet the cap; when protected clones
+          // alone exceed it, keep them all.
+          let deletable = archiveURLs.indices
+            .filter { !isProtected(archiveURLs[$0]) && !removed.contains($0) }
+            .reduce(Int64(0)) { $0 + sizes[$1] }
+          if total - deletable > maxArchiveBytes { break }
+        }
         var index = archiveURLs.count - 1
         while total > maxArchiveBytes, index >= 0 {
           let url = archiveURLs[index]
