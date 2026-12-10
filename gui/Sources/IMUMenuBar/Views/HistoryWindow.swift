@@ -242,9 +242,9 @@ struct HistoryWindow: View {
   private func showCompactSummary(_ result: CompactBatchResult) {
     let humanReclaimed = Self.formatBytes(result.bytesReclaimed)
     if result.failed == 0 {
-      compactAllStatus = "Compacted \(result.ok) — reclaimed \(humanReclaimed)"
+      compactAllStatus = "Compacted \(result.ok) — reclaimed up to \(humanReclaimed)"
     } else {
-      compactAllStatus = "Compacted \(result.ok), failed \(result.failed) — reclaimed \(humanReclaimed)"
+      compactAllStatus = "Compacted \(result.ok), failed \(result.failed) — reclaimed up to \(humanReclaimed)"
     }
     Task { @MainActor in
       try? await Task.sleep(nanoseconds: 4_000_000_000)

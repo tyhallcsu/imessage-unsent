@@ -247,9 +247,9 @@ else
     "Run 'make daemon-install' to create it, or wait until the first recovery."
 fi
 
-# --- Archive storage (allocated size; du counts blocks, not logical bytes) ---
-# APFS clones of chat.db share blocks with the live database, so this can
-# still overstate the space deleting archives would free.
+# --- Archive storage (du: per-archive logical size) ---
+# APFS clones of chat.db share blocks with the live database, so this
+# overstates the space deleting archives would free; compare df before/after.
 storage_fix="Use Compact all, or lower archive_retention."
 if [[ -d "$ARCHIVES_DIR" ]]; then
   archives_kb="$(du -sk "$ARCHIVES_DIR" 2>/dev/null | awk '{print $1}')"

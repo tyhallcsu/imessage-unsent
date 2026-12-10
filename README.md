@@ -322,7 +322,7 @@ The cases this tool will reliably miss:
 - **Empty `attributedBody` after retraction.** iMessage clears both `text` and `attributedBody` on retract. If the WAL no longer contains the pre-retract page, the attributedBody vector fails too.
 - **Group chats where another member retracts.** The retract event may not flush new attributedBody / text bytes to the WAL on your device at all if the message was already considered delivered; the row update is small.
 - **Attachments.** This tool recovers text only. Image / file unsends are out of scope.
-- **Anything that was unsent before you installed the daemon.** The daemon starts watching from **5 minutes before its first launch** and does not import history. This is deliberate: the WAL pages behind older retractions have almost always been checkpointed away, so a backfill is overwhelmingly likely to recover nothing while costing a full `chat.db` clone per event. On one real 412k-message database an unbounded first run produced **243 archives in 111 seconds**, each cloning a ~900 MB `chat.db`, and recovered **0 of 243** ([#160](https://github.com/tyhallcsu/imessage-unsent/issues/160)). Five minutes is a policy bound rather than a hard limit — the live WAL can still hold older frames — which is why the window is configurable.
+- **Anything that was unsent before you installed the daemon.** The daemon starts watching from **5 minutes before its first launch** and does not import history. This is deliberate: the WAL pages behind older retractions have almost always been checkpointed away, so a backfill is overwhelmingly likely to recover nothing while costing a full `chat.db` clone per event. On one real 412k-message database an unbounded first run produced **243 archives in 111 seconds**, each cloning a ~900 MB `chat.db` (logical size; clones share blocks with the live database, so the physical cost is far lower), and recovered **0 of 243** ([#160](https://github.com/tyhallcsu/imessage-unsent/issues/160)). Five minutes is a policy bound rather than a hard limit — the live WAL can still hold older frames — which is why the window is configurable.
 
   The *fact* that those older retractions happened is not lost — the rows are still in `chat.db` and queryable at any time. Their text is very unlikely to still be reachable, but that is a matter of odds rather than a guarantee, which is why the window is adjustable rather than fixed. If you want a one-off backfill anyway, set `monitoring_grace_seconds` in `~/.config/imessage-unsent/config.toml` to something larger than the age of your database (it must be a top-level key, above any `[section]` header). `0` means "from this moment on"; the default is `300`.
 
@@ -619,6 +619,7 @@ echo '{"op":"recent","limit":3}' | nc -U ~/Library/Application\ Support/imessage
 
 # drop the chat.db snapshot family from one archive (keeps recovered text + manifest)
 echo '{"op":"compact","id":"2026-04-30T120000Z-101"}' | nc -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
+# bytes_reclaimed is logical size; real freed space is smaller (APFS clones share blocks) — measure with df
 # {"bytes_reclaimed":1153433600,"compacted":"2026-04-30T120000Z-101","ok":true,"removed_files":[...]}
 ```
 
