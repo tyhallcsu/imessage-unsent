@@ -102,6 +102,7 @@ final class HistoryGroupingTests: XCTestCase {
       .unknownHandle: "Not recoverable — sender not found",
       .notInLocalWAL: "Not recoverable — never reached this Mac",
       .attachmentOnly: "Not recoverable — attachment only, no text",
+      .overflowUnfollowed: "Not recoverable — too long, overflow pages gone",
       .predatesMonitoring: "Not recoverable — sent before monitoring started",
       .scriptError: "Not recoverable — recovery script failed",
       .unknown: "Not recoverable — cause unknown"

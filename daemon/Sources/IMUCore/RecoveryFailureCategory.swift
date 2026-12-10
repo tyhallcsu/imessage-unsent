@@ -9,6 +9,10 @@ public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
   case unknownHandle = "unknown_handle"
   case notInLocalWAL = "not_in_local_wal"
   case attachmentOnly = "attachment_only"
+  /// The message row was found in a WAL copy, but its record spilled onto SQLite
+  /// overflow pages (over ~4 KB) and a page of the chain was in no WAL copy or
+  /// snapshot any more. Deterministic for a given archive, so a retry cannot help.
+  case overflowUnfollowed = "overflow_unfollowed"
   /// The retraction happened before this fresh-state launch started monitoring —
   /// a launch that begins from missing or quarantined state (a corrupt state file
   /// is quarantined at startup, so the daemon may well have been running for
@@ -38,6 +42,8 @@ public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
       return "This unsend never reached your device's local WAL."
     case .attachmentOnly:
       return "The original message was attachment-only — no text body to recover."
+    case .overflowUnfollowed:
+      return "Message too long: part of it was on SQLite overflow pages that were gone before capture."
     case .predatesMonitoring:
       return "This unsend happened before the daemon last started monitoring from a fresh state."
     case .scriptError:
@@ -59,6 +65,8 @@ public enum RecoveryFailureCategory: String, Codable, Equatable, CaseIterable {
       return "Common for group-chat retractions where the remote retract didn't propagate. Nothing recoverable on this device."
     case .attachmentOnly:
       return "Attachment recovery is tracked separately — see the Limitations section in README."
+    case .overflowUnfollowed:
+      return "Messages over ~4 KB span several pages; the row was found but its overflow chain was checkpointed away. Nothing more is recoverable on this Mac."
     case .predatesMonitoring:
       return "Not a defect. Recovery is expected from the point monitoring begins; events preceding a fresh-state launch land here."
     case .scriptError:

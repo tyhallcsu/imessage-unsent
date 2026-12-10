@@ -25,7 +25,7 @@ public struct RecoveryComplete: Equatable {
   /// so a clean exit with one of these retires the event (see `markTerminal`).
   public static let terminalFailureCategories: Set<RecoveryFailureCategory> = [
     .walCheckpointed, .walBufferMiss, .notInLocalWAL, .predatesMonitoring, .attachmentOnly,
-    .unknownHandle,
+    .unknownHandle, .overflowUnfollowed,
   ]
 
   /// True when recover.sh exited 0 without text but with a specific diagnosis.
