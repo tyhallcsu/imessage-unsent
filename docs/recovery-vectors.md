@@ -51,6 +51,7 @@ Vector 8 is likewise standalone. It doesn't recover *content* at all — it repo
 - `osascript -e 'tell application "Messages" to quit'` is best-effort (`|| true`). If Messages was already closed or refuses to quit, the script proceeds anyway.
 - The 2-second sleep is empirical, not pulled from any Apple doc — macOS needs a beat to release file locks after the process exits.
 - The snapshot is *the* read-only invariant the project enforces. The Notify-only guardrail bats test ([`tests/bats/60-guardrail-no-chatdb-writes.bats`](../tests/bats/60-guardrail-no-chatdb-writes.bats)) sha256s the live fixture before and after a recovery run and asserts equality.
+- In the daemon path the snapshot is taken with `clonefile(2)` ([`ArchiveCloner.swift`](../daemon/Sources/IMUCore/ArchiveCloner.swift)), not `cp`, so a fresh archive shares its blocks with the live `chat.db` and costs almost nothing on disk. `du` and the GUI report the **logical size** (the full database per archive), which overstates the physical cost; blocks only become unique as Messages.app rewrites pages. Measure real usage or reclaimed space with `df` before and after. See [disk-usage.md](disk-usage.md).
 - WAL recovery (Vector 4) is racing checkpointing on the live system. Snapshotting *fast* is what makes Vector 4 work — every second between unsend and snapshot is another second SQLite has to checkpoint and erase the pre-retraction page image.
 
 ---

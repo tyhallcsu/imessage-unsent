@@ -81,7 +81,7 @@ struct HistoryWindow: View {
       case let .recovered(count):
         Text("This drops the chat.db snapshot files from \(count) archives but keeps the recovered text + metadata. The action cannot be undone — recover.sh can no longer be re-run against compacted archives.")
       case let .failed(count, bytes):
-        Text("\(count) archive\(count == 1 ? "" : "s") recovered nothing. Delete their database snapshots to free \(Self.formatBytes(bytes))? This can't be undone.")
+        Text("\(count) archive\(count == 1 ? "" : "s") recovered nothing. Delete their database snapshots to free up to \(Self.formatBytes(bytes))? That is logical size; APFS clones share blocks, so the real space freed is usually less. This can't be undone.")
       }
     }
     .onChange(of: compactFlow.isRunning) { running in
