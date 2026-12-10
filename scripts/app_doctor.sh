@@ -28,11 +28,11 @@ SERVICE_TARGET="gui/$(id -u)/com.imu.watcher"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION_SWIFT="$REPO_DIR/daemon/Sources/IMUCore/Version.swift"
 
-# Thresholds in KiB (decimal GB, matching the GUI). Overridable so tests can
-# exercise each branch with tiny fake trees.
-ARCHIVE_WARN_KB="${IMU_DOCTOR_ARCHIVE_WARN_KB:-1953125}"   # 2 GB
-ARCHIVE_FAIL_KB="${IMU_DOCTOR_ARCHIVE_FAIL_KB:-9765625}"   # 10 GB
-FREE_WARN_KB="${IMU_DOCTOR_FREE_WARN_KB:-9765625}"         # 10 GB
+# Thresholds in KiB, matching the GUI's StorageThresholds.defaults.
+# Overridable so tests can exercise each branch with tiny fake trees.
+ARCHIVE_WARN_KB="${IMU_DOCTOR_ARCHIVE_WARN_KB:-5242880}"   # 5 GiB
+FREE_WARN_KB="${IMU_DOCTOR_FREE_WARN_KB:-14648438}"        # 15 GB (decimal)
+FREE_FAIL_KB="${IMU_DOCTOR_FREE_FAIL_KB:-4882813}"         # 5 GB (decimal)
 # Line printed by every imu-watcher built since #141 (strict argv handling).
 # Older binaries treat --version as "start the daemon", so they are never run.
 STRICT_ARGV_MARKER='usage: imu-watcher [--version'
@@ -250,35 +250,36 @@ fi
 # --- Archive storage (allocated size; du counts blocks, not logical bytes) ---
 # APFS clones of chat.db share blocks with the live database, so this can
 # still overstate the space deleting archives would free.
-storage_fix="Use Compact all, or lower archive_retention."
+storage_fix="Open History and use Compact all, or lower archive_retention."
 if [[ -d "$ARCHIVES_DIR" ]]; then
   archives_kb="$(du -sk "$ARCHIVES_DIR" 2>/dev/null | awk '{print $1}')"
   archives_kb="${archives_kb:-0}"
-  if (( archives_kb > ARCHIVE_FAIL_KB )); then
-    emit FAIL archive.storage "Archive storage" \
-      "$(human_kb "$archives_kb") on disk — over $(human_kb "$ARCHIVE_FAIL_KB")" "$storage_fix"
-  elif (( archives_kb > ARCHIVE_WARN_KB )); then
-    emit WARN archive.storage "Archive storage" \
+  if (( archives_kb > ARCHIVE_WARN_KB )); then
+    emit WARN archives.size "Archive storage" \
       "$(human_kb "$archives_kb") on disk — over $(human_kb "$ARCHIVE_WARN_KB")" "$storage_fix"
   else
-    emit PASS archive.storage "Archive storage" "$(human_kb "$archives_kb") on disk"
+    emit PASS archives.size "Archive storage" "$(human_kb "$archives_kb") on disk"
   fi
 else
-  emit INFO archive.storage "Archive storage" "No archives yet"
+  emit INFO archives.size "Archive storage" "No archives yet"
 fi
 
-# --- Free disk space on the archives volume ---
-volume_probe="$ARCHIVES_DIR"
+# --- Free disk space on the data-dir volume ---
+volume_probe="$APP_SUPPORT"
 while [[ ! -e "$volume_probe" && "$volume_probe" != "/" ]]; do
   volume_probe="$(dirname "$volume_probe")"
 done
 free_kb="$(df -Pk "$volume_probe" 2>/dev/null | awk 'NR == 2 {print $4}')"
 if [[ -z "$free_kb" ]]; then
-  emit INFO disk.free "Free disk space" "Could not determine free space on the archives volume"
+  emit INFO disk.free "Free disk space" "Could not determine free space on the data volume"
+elif (( free_kb < FREE_FAIL_KB )); then
+  emit FAIL disk.free "Free disk space" \
+    "$(human_kb "$free_kb") free — under $(human_kb "$FREE_FAIL_KB")" \
+    "Free up disk space. $storage_fix"
 elif (( free_kb < FREE_WARN_KB )); then
   emit WARN disk.free "Free disk space" \
     "$(human_kb "$free_kb") free — under $(human_kb "$FREE_WARN_KB")" \
     "Free up disk space. $storage_fix"
 else
-  emit PASS disk.free "Free disk space" "$(human_kb "$free_kb") free on the archives volume"
+  emit PASS disk.free "Free disk space" "$(human_kb "$free_kb") free on the data volume"
 fi
