@@ -86,15 +86,17 @@ After every archive the daemon prunes the `archives/` folder in three passes:
    deleted. Age comes from the timestamp in the directory name. `0` turns the
    age cap off.
 3. **Bytes.** While the archives together occupy more than `archive_max_bytes`
-   (default 5 GiB, `5368709120`), the oldest is deleted. `0` turns the byte cap
+   (default 5 GiB, `5368709120`), archives still holding a full `chat.db` clone
+   (64 MiB or more) are deleted oldest first; only if that is not enough are
+   the small, compacted ones deleted, again oldest first. `0` turns the byte cap
    off.
 
 The archive the daemon has just written is never removed by any pass, and the
 newest archive is never removed by the age or byte caps.
 
 The byte cap counts **allocated** blocks (`st_blocks`), not logical file size.
-A compacted archive counts for its few KB, so the cap removes full clones
-first in practice. A `chat.db` clone counts in full even while it still shares
+A compacted archive counts for its few KB and holds the only copy of its
+recovered text, so the cap removes full clones before it. A `chat.db` clone counts in full even while it still shares
 blocks with the live database (see [Clone semantics](#clone-semantics-why-one-archive-is-cheaper-than-it-looks)), so the cap can delete archives a
 little earlier than strictly needed. It never lets the folder grow past the cap
 because of shared-block accounting.

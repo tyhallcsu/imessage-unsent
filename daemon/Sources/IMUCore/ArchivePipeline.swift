@@ -287,6 +287,11 @@ public struct ArchivePipeline {
   /// it would make one large clone delete every older archive, including compacted
   /// ones that hold the only copy of recovered text, without ever meeting the cap.
   /// It is counted from the next run on, once it is just another archive.
+  ///
+  /// The byte cap removes archives still holding a full clone before any smaller
+  /// one, oldest first within each group. A compacted archive is the only copy of
+  /// its recovered text and frees next to nothing, so it goes only when deleting
+  /// every unprotected clone still leaves the total over the cap.
   public func pruneArchives(protecting: URL? = nil) throws {
     guard fileManager.fileExists(atPath: archivesDir.path) else {
       return
@@ -333,21 +338,31 @@ public struct ArchivePipeline {
     }
 
     if maxArchiveBytes > 0 {
-      var sizes = archiveURLs.map { $0.lastPathComponent == protectingName ? 0 : allocatedSizeProbe($0) }
+      let sizes = archiveURLs.map { $0.lastPathComponent == protectingName ? 0 : allocatedSizeProbe($0) }
       var total = sizes.reduce(0, +)
-      // Oldest first; protected archives stay and keep counting towards `total`.
-      var index = archiveURLs.count - 1
-      while total > maxArchiveBytes, index >= 0 {
-        let url = archiveURLs[index]
-        if !isProtected(url) {
-          try fileManager.removeItem(at: url)
-          total -= sizes[index]
-          sizes[index] = 0
+      // Full clones go first, oldest first; only then the small archives, oldest
+      // first. Protected archives stay and keep counting towards `total`.
+      var removed = Set<Int>()
+      for clonesOnly in [true, false] {
+        var index = archiveURLs.count - 1
+        while total > maxArchiveBytes, index >= 0 {
+          let url = archiveURLs[index]
+          if !isProtected(url), !removed.contains(index),
+             !clonesOnly || sizes[index] >= Self.fullCloneMinBytes {
+            try fileManager.removeItem(at: url)
+            total -= sizes[index]
+            removed.insert(index)
+          }
+          index -= 1
         }
-        index -= 1
       }
     }
   }
+
+  /// Allocated size from which the byte cap treats an archive as still holding a
+  /// full `chat.db` clone. Everything else in an archive (WAL, `wal-history/`,
+  /// reports) stays well below this; see docs/disk-usage.md.
+  static let fullCloneMinBytes: Int64 = 64 * 1_048_576
 
   /// When the archive was taken: the timestamp in its directory name, else the
   /// directory's creation date. `nil` (never age-pruned) when neither is known.
