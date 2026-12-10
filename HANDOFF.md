@@ -3,11 +3,28 @@
 Crash-safe state-of-record. If a session died mid-flight, start here, then **re-verify
 everything** — this file is a lead, not a fact.
 
-- **Last updated:** 2026-12-09
-- **Verified position:** `main` @ `501772c` (v0.6.3 version bump), clean, 0 open PRs
-- **Status:** archive-bloat fix verified end to end on a real install; v0.6.3 tag next
+- **Last updated:** 2026-12-10
+- **Verified position:** `main` @ `98bb1ec`, v0.6.3 installed; 1 open PR (#210, needs a second human reviewer)
+- **Status:** round 2 merged (#211–#215); next is the overflow-page fix (progress items 51–53)
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
+
+## Status 2026-12-10 — round 2: archive caps, Doctor disk checks, overflow root cause
+
+| PR | Change | Merge |
+|---|---|---|
+| #211 | Test: one recovered unsend leaves exactly one compacted archive; fixed a duplicate-archive bug when dedup state is lost | `b9956ef` |
+| #213 | Research: WhatsApp delete-for-everyone (GO for a controlled test, NO-GO on code yet) | `69b3c81` |
+| #214 | App Doctor: `archives.size` (allocated > 5 GiB) and `disk.free` (warn < 15 GB, fail < 5 GB) | `1352a92` |
+| #215 | #189: `archive_max_bytes` (5 GiB) + `archive_max_age_days` (30) caps; review fixed 3 proven defects | `df317b8` |
+| #212 | #190: measure reclaimed space with `df`, not `du` | `98bb1ec` |
+
+- **Open:** #210 legal & ethics doc (#22). Merged main in, corrected the "no outbound data" claim (the optional webhook sends recovery JSON). `ethics-review-required`: needs a second human reviewer before merge.
+- **Item 29 root cause (rowid 440485):** not a checkpoint. The message was ~5.8K chars, so its record spilled onto SQLite overflow pages, and `wal_extract.py` stops at the local payload (`overflow_hits`, ~L156–198). `recover.sh:588` then defaults the label to `wal_checkpointed`. The archived WAL + both wal-history snapshots still hold the frames, so a chain-following fix should recover it retroactively. Next work: progress items 51–53.
+- **Repo:** delete-branch-on-merge turned on 2026-12-10.
+- **CI note:** macOS jobs (bats, gui) were cancelled several times after ~20 min with no steps run (runner never assigned). Reruns passed; local gates were also green.
+- **Disk:** a read-only sweep found 72 GB of stale Chrome `code_sign_clone.*` dirs under `/private/var/folders/…/X/`. Left in place by the user's choice.
+- **Installed daemon is still 0.6.3 (a2b323b):** the #211/#215 changes are not installed. Reinstall needs the Full Disk Access re-toggle.
 
 ## Status 2026-12-09 — verified end to end, v0.6.3
 
@@ -99,7 +116,7 @@ they are missing, the viewer falls back to `progress.seed.json` and badges itsel
 
 ## Current next action
 
-**Tag `v0.6.3`** on `501772c` after main CI passes, then reinstall daemon + app from the release and re-toggle Full Disk Access. (#127 actionlint is already done.)
+**Follow SQLite overflow chains in `scripts/lib/wal_extract.py`** (progress items 51–53), then re-run recovery on archive `2026-12-07T003328Z-440485`. After that: cut v0.6.4 (needs your OK) and reinstall + re-toggle Full Disk Access. #210 waits for a second human reviewer.
 
 ## Do not do these without a human
 

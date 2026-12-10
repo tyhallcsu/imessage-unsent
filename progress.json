@@ -182,9 +182,20 @@
     { "id": 36, "task": "Auto-compact archives after a successful recovery", "status": "done", "pr": 207, "merge": "bca6f41" },
     { "id": 37, "task": "Stop echoing every log line into watcher.err.log", "status": "done", "pr": 206, "merge": "d2f77e1" },
     { "id": 38, "task": "Bump daemon version to 0.6.3", "status": "done", "pr": 208, "merge": "501772c" },
-    { "id": 39, "task": "Tag v0.6.3 + reinstall daemon/app from the release + Full Disk Access re-toggle", "status": "pending", "needs": "user (FDA)" },
-    { "id": 40, "task": "Turn on delete-branch-on-merge", "status": "pending", "needs": "user OK" },
-    { "id": 41, "task": "Review HOLD branch docs/22-legal-and-ethics", "status": "pending" },
-    { "id": 42, "task": "Free disk back above 15 GB", "status": "pending", "evidence": "9.7 GB free 2026-12-09" }
+    { "id": 39, "task": "Tag v0.6.3 + reinstall daemon/app from the release + Full Disk Access re-toggle", "status": "done", "evidence": "0.6.3 daemon + app; FDA allowed 2026-12-10T17:40Z; clean restart, 0 errors" },
+    { "id": 40, "task": "Turn on delete-branch-on-merge", "status": "done", "evidence": "repo setting on 2026-12-10T19:15Z" },
+    { "id": 41, "task": "Review HOLD branch docs/22-legal-and-ethics", "status": "in_progress", "pr": 210, "needs": "second human reviewer (ethics-review-required)" },
+    { "id": 42, "task": "Free disk back above 15 GB", "status": "blocked", "evidence": "report 2026-12-10: 72 GB stale Chrome code_sign_clone dirs; user chose not now" },
+    { "id": 43, "task": "#189 cap archives by bytes and age", "status": "done", "pr": 215, "merge": "df317b8" },
+    { "id": 44, "task": "#190 docs: measure with df, not du", "status": "done", "pr": 212, "merge": "98bb1ec" },
+    { "id": 45, "task": "Test: 1 recovered unsend -> 1 compacted archive", "status": "done", "pr": 211, "merge": "b9956ef" },
+    { "id": 46, "task": "App Doctor: large archives + low free disk", "status": "done", "pr": 214, "merge": "1352a92" },
+    { "id": 47, "task": "#192 WhatsApp delete-for-everyone research", "status": "done", "pr": 213, "merge": "69b3c81" },
+    { "id": 48, "task": "Sync dashboard, HANDOFF, progress.json", "status": "done" },
+    { "id": 49, "task": "#26 roadmap issue: add v0.6.3 milestones", "status": "pending" },
+    { "id": 50, "task": "Cut v0.6.4 after round 2", "status": "pending", "needs": "user OK" },
+    { "id": 51, "task": "wal_extract.py: follow SQLite overflow chains (long messages)", "status": "pending", "evidence": "item 29 root cause" },
+    { "id": 52, "task": "Failure category overflow_unfollowed + warnings in report", "status": "pending" },
+    { "id": 53, "task": "Docs: disclose >4 KB message limit", "status": "pending" }
   ]
 }
