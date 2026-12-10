@@ -8,7 +8,7 @@
 | | |
 |---|---|
 | **Designed for** | Recovering messages **you received** on a Mac **you own**, where the sender retracted ("unsent") the message before you could read it. |
-| **Default mode** | **Notify-only**: the live `chat.db` is opened read-only and never modified; recovered text is archived under your user data directory; macOS notifications surface results. |
+| **Default mode** | **Notify-only**: the live `chat.db` is opened read-only and never modified; recovered text is archived locally under `~/Library/Application Support/imessage-unsent/archives/`; the menu-bar app surfaces results as macOS notifications. Nothing leaves the Mac unless you configure the optional webhook yourself (off by default). |
 | **Off-limits**  | Any device you do not own; any message you were not the intended recipient of; mutation of `chat.db` (gated behind `experimental.restore_mode = true` and a consent flow tracked in [#16](https://github.com/tyhallcsu/imessage-unsent/issues/16)); intercepting messages in transit (this tool **cannot** do that — APNs payloads are end-to-end encrypted). |
 
 The remainder of this document expands these into operational guidance, surveys the relevant US federal and state statutes plus GDPR/UK DPA scope notes, and proposes the language that the GUI's first-run consent dialog should display.
@@ -31,7 +31,7 @@ This tool **must not** be used for:
 - **Devices you do not own or are not authorized to access.** Running this on a partner's, child's, employee's, or family member's Mac without their knowledge is the kind of access that statutes like the CFAA and ECPA were written to prosecute.
 - **Conversations you are not a participant in.** If the `chat.db` belongs to someone else and you are not a recipient on the messages you're recovering, you are reading other people's mail.
 - **Defeating device or account security.** No path in this codebase tries to bypass FileVault, escalate privilege, or work around macOS's Full Disk Access prompt — and none ever will. If you are tempted to add such a path, do not.
-- **Building a surveillance or stalkerware product.** This tool is published openly so you can audit what it does and does not do. It does not exfiltrate, upload, transmit, or report to any third party, and the maintainers will not accept patches that add such capabilities.
+- **Building a surveillance or stalkerware product.** This tool is published openly so you can audit what it does and does not do. It has no telemetry, analytics, or update check, and does not report to the maintainers or any third party. The only outbound path is the optional, **off-by-default** webhook (`[notifications].webhook`), which posts to an endpoint *you* configure — see [§ 3.1](#31-what-stays-on-the-mac). The maintainers will not accept patches that add covert or third-party transmission.
 - **Producing court-admissible forensic evidence.** This is a tactical script for personal use, not a forensic suite. There is no chain-of-custody, no input hashing, no signed report. If you need court-admissible artifacts, use a real forensic product and a qualified examiner.
 
 If any of those describe what you are about to do — **stop and consult a lawyer first**. The fact that this tool exists is not a permission slip.
@@ -46,7 +46,16 @@ Three different technical actions get conflated in casual conversation. The lega
 | **Mutation of `chat.db`** (writing recovered text back into the live row) | 🚧 Gated. Tracked by [#16](https://github.com/tyhallcsu/imessage-unsent/issues/16); requires both `experimental.restore_mode = true` in config **and** a per-invocation consent dialog (yet to ship). | A different posture: you are now causing changes on your own device that may iCloud-sync to other devices including the sender's. See README's [Modes — Recover vs Restore](../README.md#modes--recover-vs-restore) section for why the project ships Notify-only as the default. |
 | **Interception of messages in transit** | ❌ **Not possible** with this tool. iMessage payloads delivered over APNs (Apple Push Notification service) are end-to-end encrypted between the sender's and recipient's devices. This tool reads the *result* after delivery, not the channel. | Tools that intercept messages in transit fall under the federal Wiretap Act and many state equivalents. This is the bright line the project will not cross. |
 
-Treat anything in the second column as the entire scope of what the published code does. Anything in the third column is excluded by design.
+Treat the first row as the entire scope of what the published code does. The second row is not shipped; the third is excluded by design.
+
+### 3.1 What stays on the Mac
+
+These describe the current shipped behaviour; [SECURITY.md](../SECURITY.md) is the authoritative threat model.
+
+- **Archives are local.** Each recovery is written to a per-event directory under `~/Library/Application Support/imessage-unsent/archives/` (directory mode `0700`). The recovered text sits in that directory's `recovery.json` / `report.txt`.
+- **Archives are trimmed automatically.** With the default `auto_compact_recovered = true`, once an archive's text has been recovered the daemon deletes the bulky working copies (the `chat.db` snapshot and WAL history) and keeps only the recovered text and manifest. Count-based retention (`archive_retention`) prunes the oldest archives. You can also delete or compact individual archives from the menu-bar app.
+- **Contact names are resolved locally.** The daemon may open your local Contacts database read-only to label a sender; it does not query any online directory.
+- **No network by default.** The daemon and menu-bar app make no network requests in the default configuration. If you set `[notifications].webhook`, each recovery's JSON — **including the recovered text** — is POSTed to that URL (HTTPS required except for loopback, optional HMAC signature). Once you enable that, the text leaves your device and lands wherever that endpoint stores it; the privacy and legal analysis below then also applies to that endpoint.
 
 ## 4. US federal statutes commonly raised
 
@@ -101,6 +110,9 @@ UK DPA 2018 maps closely onto GDPR for these purposes; the mental model is the s
 
 The acceptance criteria in [#22](https://github.com/tyhallcsu/imessage-unsent/issues/22) ask this document to specify the language the GUI's first-run consent dialog must surface. Two dialogs are in scope: the **first-run scope acknowledgement** (always shown), and the **Restore-mode per-invocation consent** (only shown if the user has flipped `experimental.restore_mode = true`, and only after [#16](https://github.com/tyhallcsu/imessage-unsent/issues/16) ships).
 
+> [!NOTE]
+> **Status:** neither dialog is implemented in the menu-bar app yet. The text below is the specification for whoever builds them.
+
 ### 7.1 First-run scope acknowledgement (always shown)
 
 Required content (the Swift implementer is free to refine wording, but the four bullets below must be present and the user must explicitly check or click to acknowledge):
@@ -110,7 +122,7 @@ Required content (the Swift implementer is free to refine wording, but the four 
 > This tool recovers iMessage content that was retracted ("unsent") on a Mac you own. Before you continue:
 >
 > - **Use this only on your own Mac**, with your own Apple ID, on conversations you participate in. Using it on someone else's device or messages may violate the federal CFAA, ECPA, state privacy laws, or equivalent statutes outside the US.
-> - **Recovered text stays on this device**, in your user data directory. The tool does not upload, transmit, or share recovered content with anyone.
+> - **Recovered text stays on this device**, in your user data directory. The tool does not upload, transmit, or share recovered content with anyone unless you configure the optional webhook yourself.
 > - **Apple's Messages UI will still say *"X unsent a message."*** This tool does not write back to the live message database. Messages will continue to truthfully reflect the sender's retraction in the Apple UI.
 > - **This tool is not legal advice.** If your situation is non-routine — disputes, shared devices, employer-managed Macs — consult a lawyer first.
 >
@@ -144,7 +156,7 @@ The dialog must require typing the handle, must default to **Cancel**, and must 
 The honest answer to "is it legal for me to recover this message?" is "it depends on facts that the codebase cannot see." Practical defaults:
 
 1. **If you own the device and you were the recipient**, you are squarely within the intended use. Run the tool.
-2. **If anything else is true** — shared device, work device, conversation you weren't part of, dispute or litigation in progress, EU/UK individuals involved, planning to disclose the recovered text to anyone — pause and consult a lawyer in your jurisdiction *before* running the tool. Recovered text is not unrecoverable. A 30-minute consult is cheaper than the alternative.
+2. **If anything else is true** — shared device, work device, conversation you weren't part of, dispute or litigation in progress, EU/UK individuals involved, planning to disclose the recovered text to anyone — pause and consult a lawyer in your jurisdiction *before* running the tool. The archived text stays on your Mac while you wait, so pausing costs you nothing. A 30-minute consult is cheaper than the alternative.
 3. **If you are recovering a message on someone else's behalf**, get their written authorization first, narrow the scope to the specific conversation, and document what you did. Do not use this tool as part of an undisclosed investigation.
 
 ## See also
