@@ -52,7 +52,7 @@ load helpers
   [[ "$output" != *"SECRET-MARKER-DO-NOT-LEAK"* ]]
 }
 
-# --- daemon.version / archive.storage / disk.free (parity with the GUI) ---
+# --- daemon.version / archives.size / disk.free (parity with the GUI) ---
 
 _fake_watcher() {
   # $1 = fake home, $2 = body of the --version branch
@@ -109,31 +109,37 @@ _fake_watcher() {
   [ ! -e "$fake_home/executed" ]
 }
 
-@test "app_doctor.sh archive.storage thresholds: pass, warn, fail" {
+@test "app_doctor.sh archives.size: pass under, warn over the threshold" {
   fake_home="$(imu_test_root)"
   archives="$fake_home/Library/Application Support/imessage-unsent/archives/a1"
   mkdir -p "$archives"
   dd if=/dev/zero of="$archives/blob" bs=1024 count=256 2>/dev/null
 
   HOME="$fake_home" run "$REPO_DIR/scripts/app_doctor.sh"
-  [[ "$output" == *"[PASS] archive.storage"* ]]
+  [[ "$output" == *"[PASS] archives.size"* ]]
 
   HOME="$fake_home" IMU_DOCTOR_ARCHIVE_WARN_KB=64 run "$REPO_DIR/scripts/app_doctor.sh"
-  [[ "$output" == *"[WARN] archive.storage"* ]]
-  [[ "$output" == *"Use Compact all, or lower archive_retention."* ]]
-
-  HOME="$fake_home" IMU_DOCTOR_ARCHIVE_WARN_KB=64 IMU_DOCTOR_ARCHIVE_FAIL_KB=128 run "$REPO_DIR/scripts/app_doctor.sh"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"[FAIL] archive.storage"* ]]
+  [[ "$output" == *"[WARN] archives.size"* ]]
+  [[ "$output" == *"Open History and use Compact all"* ]]
 }
 
-@test "app_doctor.sh disk.free warns under the threshold" {
+@test "app_doctor.sh archives.size default threshold is 5 GiB" {
+  grep -q 'IMU_DOCTOR_ARCHIVE_WARN_KB:-5242880}' "$REPO_DIR/scripts/app_doctor.sh"
+}
+
+@test "app_doctor.sh disk.free: pass, warn, fail" {
   fake_home="$(imu_test_root)"
 
-  HOME="$fake_home" IMU_DOCTOR_FREE_WARN_KB=1 run "$REPO_DIR/scripts/app_doctor.sh"
+  HOME="$fake_home" IMU_DOCTOR_FREE_WARN_KB=2 IMU_DOCTOR_FREE_FAIL_KB=1 run "$REPO_DIR/scripts/app_doctor.sh"
   [[ "$output" == *"[PASS] disk.free"* ]]
 
-  HOME="$fake_home" IMU_DOCTOR_FREE_WARN_KB=999999999999 run "$REPO_DIR/scripts/app_doctor.sh"
+  HOME="$fake_home" IMU_DOCTOR_FREE_WARN_KB=999999999999 IMU_DOCTOR_FREE_FAIL_KB=1 run "$REPO_DIR/scripts/app_doctor.sh"
   [ "$status" -eq 0 ]
   [[ "$output" == *"[WARN] disk.free"* ]]
+
+  HOME="$fake_home" IMU_DOCTOR_FREE_WARN_KB=999999999999 IMU_DOCTOR_FREE_FAIL_KB=999999999998 run "$REPO_DIR/scripts/app_doctor.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[FAIL] disk.free"* ]]
+  [[ "$output" == *"Free up disk space."* ]]
 }

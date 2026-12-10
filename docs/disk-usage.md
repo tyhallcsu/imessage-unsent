@@ -146,8 +146,11 @@ Restart the daemon after hand edits.
 2. Count archives: `ls ~/Library/Application\ Support/imessage-unsent/archives | wc -l`.
    Many archives with near-identical timestamps point to the retry bug in old
    daemon builds.
-3. Open App Doctor in the menu bar app. It reports the storage state and
-   whether the running daemon is older than the app.
+3. Open App Doctor in the menu bar app (or run `make doctor`). It reports the
+   storage state and whether the running daemon is older than the app.
+   `archives.size` warns when archives take more than 5 GiB allocated;
+   `disk.free` warns under 15 GB and fails under 5 GB free on the volume
+   holding `~/Library/Application Support/imessage-unsent`.
 4. Run Compact all, then lower `archive_retention`.
 5. Upgrade the daemon if it is old (below).
 

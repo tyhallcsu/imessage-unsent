@@ -297,6 +297,30 @@ public protocol HealthChecking {
   func runAll() async -> [HealthCheck]
 }
 
+/// Byte thresholds for the `archives.size` and `disk.free` checks. Injectable
+/// so tests can exercise each branch without multi-GB fixtures.
+public struct StorageThresholds: Equatable, Sendable {
+  /// Allocated archive size above which App Doctor warns.
+  public var archivesWarnBytes: Int64
+  /// Free space on the data volume below which App Doctor warns.
+  public var freeDiskWarnBytes: Int64
+  /// Free space on the data volume below which App Doctor fails.
+  public var freeDiskFailBytes: Int64
+
+  public init(archivesWarnBytes: Int64, freeDiskWarnBytes: Int64, freeDiskFailBytes: Int64) {
+    self.archivesWarnBytes = archivesWarnBytes
+    self.freeDiskWarnBytes = freeDiskWarnBytes
+    self.freeDiskFailBytes = freeDiskFailBytes
+  }
+
+  /// 5 GiB of archives; 15 GB / 5 GB free (decimal, matching Finder).
+  public static let defaults = StorageThresholds(
+    archivesWarnBytes: 5 * 1_073_741_824,
+    freeDiskWarnBytes: 15_000_000_000,
+    freeDiskFailBytes: 5_000_000_000
+  )
+}
+
 /// Runs the full battery of App Doctor checks against the local install. All
 /// dependencies are injectable: tests pass stubs that never touch
 /// `~/Library/Messages`, the daemon socket, or `UNUserNotificationCenter`.
@@ -311,13 +335,7 @@ public final class DefaultHealthChecker: HealthChecking {
   private let storage: StorageProbing
   private let daemonVersionProbe: DaemonVersionProbing
   private let expectedDaemonVersion: String?
-
-  /// Archive storage thresholds (allocated bytes, decimal GB to match the
-  /// History window's `ByteCountFormatter`).
-  public static let archiveStorageWarnBytes: Int64 = 2_000_000_000
-  public static let archiveStorageFailBytes: Int64 = 10_000_000_000
-  /// Free space on the archives volume below which App Doctor warns.
-  public static let freeDiskWarnBytes: Int64 = 10_000_000_000
+  private let thresholds: StorageThresholds
 
   public init(
     paths: HealthCheckPaths = .defaults(),
@@ -329,7 +347,8 @@ public final class DefaultHealthChecker: HealthChecking {
     configLoader: @escaping (URL) -> SettingsConfig? = DefaultHealthChecker.defaultConfigLoader,
     storage: StorageProbing = DefaultStorageProbe(),
     daemonVersionProbe: DaemonVersionProbing = DefaultDaemonVersionProbe(),
-    expectedDaemonVersion: String? = DefaultHealthChecker.bundledDaemonVersion()
+    expectedDaemonVersion: String? = DefaultHealthChecker.bundledDaemonVersion(),
+    thresholds: StorageThresholds = .defaults
   ) {
     self.paths = paths
     self.daemon = daemon
@@ -341,6 +360,7 @@ public final class DefaultHealthChecker: HealthChecking {
     self.storage = storage
     self.daemonVersionProbe = daemonVersionProbe
     self.expectedDaemonVersion = expectedDaemonVersion
+    self.thresholds = thresholds
   }
 
   /// The daemon version this app build expects. Release builds stamp the
@@ -883,7 +903,7 @@ public final class DefaultHealthChecker: HealthChecking {
   }
 
   private func checkArchiveStorage(paths: HealthCheckPaths) -> HealthCheck {
-    let id = "archive.storage"
+    let id = "archives.size"
     let title = "Archive storage"
     let order = 3
     let url = paths.archivesDir
@@ -895,15 +915,12 @@ public final class DefaultHealthChecker: HealthChecking {
       )
     }
     let detail = "Allocated size of \(url.path). APFS clones of `chat.db` share blocks with the live database, so this can overstate the space actually freed by deleting archives."
-    let remediation = "Use Compact all, or lower archive_retention."
+    let remediation = "Open History and use Compact all, or lower archive_retention."
     let severity: HealthSeverity
     let summary: String
-    if bytes > Self.archiveStorageFailBytes {
-      severity = .fail
-      summary = "\(formatBytes(bytes)) on disk — over \(formatBytes(Self.archiveStorageFailBytes))"
-    } else if bytes > Self.archiveStorageWarnBytes {
+    if bytes > thresholds.archivesWarnBytes {
       severity = .warn
-      summary = "\(formatBytes(bytes)) on disk — over \(formatBytes(Self.archiveStorageWarnBytes))"
+      summary = "\(formatBytes(bytes)) on disk — over \(formatBytes(thresholds.archivesWarnBytes))"
     } else {
       severity = .pass
       summary = "\(formatBytes(bytes)) on disk"
@@ -921,23 +938,31 @@ public final class DefaultHealthChecker: HealthChecking {
     let id = "disk.free"
     let title = "Free disk space"
     let order = 4
-    guard let free = storage.availableBytes(onVolumeOf: paths.archivesDir) else {
+    guard let free = storage.availableBytes(onVolumeOf: paths.dataDir) else {
       return HealthCheck(
         id: id, category: .storage, order: order, severity: .info, title: title,
-        summary: "Could not determine free space on the archives volume"
+        summary: "Could not determine free space on the data volume"
       )
     }
-    if free < Self.freeDiskWarnBytes {
+    let limit: Int64
+    let severity: HealthSeverity
+    if free < thresholds.freeDiskFailBytes {
+      severity = .fail
+      limit = thresholds.freeDiskFailBytes
+    } else if free < thresholds.freeDiskWarnBytes {
+      severity = .warn
+      limit = thresholds.freeDiskWarnBytes
+    } else {
       return HealthCheck(
-        id: id, category: .storage, order: order, severity: .warn, title: title,
-        summary: "\(formatBytes(free)) free — under \(formatBytes(Self.freeDiskWarnBytes))",
-        detail: "Each recovery snapshots `chat.db` and its WAL into \(paths.archivesDir.path). A full disk makes snapshots fail and recoveries get lost.",
-        remediation: "Free up disk space. Use Compact all, or lower archive_retention."
+        id: id, category: .storage, order: order, severity: .pass, title: title,
+        summary: "\(formatBytes(free)) free on the data volume"
       )
     }
     return HealthCheck(
-      id: id, category: .storage, order: order, severity: .pass, title: title,
-      summary: "\(formatBytes(free)) free on the archives volume"
+      id: id, category: .storage, order: order, severity: severity, title: title,
+      summary: "\(formatBytes(free)) free — under \(formatBytes(limit))",
+      detail: "Each recovery snapshots `chat.db` and its WAL into \(paths.archivesDir.path). A full disk makes snapshots fail and recoveries get lost.",
+      remediation: "Free up disk space. Open History and use Compact all, or lower archive_retention."
     )
   }
 

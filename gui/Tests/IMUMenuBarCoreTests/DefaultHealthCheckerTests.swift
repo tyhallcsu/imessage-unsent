@@ -26,7 +26,7 @@ final class DefaultHealthCheckerTests: XCTestCase {
     XCTAssertEqual(byID["notifications"]?.severity, .pass)
     XCTAssertEqual(byID["daemon.log"]?.severity, .info)
     XCTAssertEqual(byID["daemon.version"]?.severity, .pass)
-    XCTAssertEqual(byID["archive.storage"]?.severity, .pass)
+    XCTAssertEqual(byID["archives.size"]?.severity, .pass)
     XCTAssertEqual(byID["disk.free"]?.severity, .pass)
 
     XCTAssertEqual(env.launchctl.lastQueriedTarget, "gui/501/com.imu.watcher",
@@ -367,46 +367,58 @@ final class DefaultHealthCheckerTests: XCTestCase {
 
   // MARK: Archive storage
 
-  func testArchiveStorage_thresholds() async {
-    let gb: Int64 = 1_000_000_000
+  func testArchivesSize_defaultThreshold_warnsOver5GiB() async {
+    let gib: Int64 = 1_073_741_824
     let cases: [(Int64, HealthSeverity)] = [
       (0, .pass),
-      (2 * gb, .pass),
-      (2 * gb + 1, .warn),
-      (10 * gb, .warn),
-      (10 * gb + 1, .fail)
+      (5 * gib, .pass),
+      (5 * gib + 1, .warn),
+      (50 * gib, .warn)
     ]
     for (bytes, expected) in cases {
       let env = TestEnvironment.allHealthy()
       env.storage.archiveBytes = bytes
       let checks = await env.checker.runAll()
-      let row = try! XCTUnwrap(checks.first { $0.id == "archive.storage" })
+      let row = try! XCTUnwrap(checks.first { $0.id == "archives.size" })
       XCTAssertEqual(row.severity, expected, "archives at \(bytes) bytes")
       if expected == .pass {
         XCTAssertNil(row.remediation)
       } else {
-        XCTAssertEqual(row.remediation, "Use Compact all, or lower archive_retention.")
+        XCTAssertEqual(row.remediation, "Open History and use Compact all, or lower archive_retention.")
       }
       XCTAssertEqual(env.storage.lastAllocatedQuery, env.paths.archivesDir.path)
     }
   }
 
-  func testArchiveStorage_isInfo_whenNoArchivesDir() async {
+  func testArchivesSize_injectedThreshold() async {
+    let thresholds = StorageThresholds(archivesWarnBytes: 1_000, freeDiskWarnBytes: 0, freeDiskFailBytes: 0)
+    let env = TestEnvironment.allHealthy(thresholds: thresholds)
+    env.storage.archiveBytes = 1_001
+    var checks = await env.checker.runAll()
+    XCTAssertEqual(checks.first { $0.id == "archives.size" }?.severity, .warn)
+    env.storage.archiveBytes = 1_000
+    checks = await env.checker.runAll()
+    XCTAssertEqual(checks.first { $0.id == "archives.size" }?.severity, .pass)
+  }
+
+  func testArchivesSize_isInfo_whenNoArchivesDir() async {
     let env = TestEnvironment.allHealthy()
     env.storage.archiveBytes = nil
     let checks = await env.checker.runAll()
-    let row = try! XCTUnwrap(checks.first { $0.id == "archive.storage" })
+    let row = try! XCTUnwrap(checks.first { $0.id == "archives.size" })
     XCTAssertEqual(row.severity, .info)
   }
 
   // MARK: Free disk space
 
-  func testFreeDisk_warnsUnder10GB() async {
+  func testFreeDisk_defaultThresholds_warnUnder15GB_failUnder5GB() async {
     let gb: Int64 = 1_000_000_000
     let cases: [(Int64?, HealthSeverity)] = [
-      (10 * gb - 1, .warn),
-      (1, .warn),
-      (10 * gb, .pass),
+      (1, .fail),
+      (5 * gb - 1, .fail),
+      (5 * gb, .warn),
+      (15 * gb - 1, .warn),
+      (15 * gb, .pass),
       (500 * gb, .pass),
       (nil, .info)
     ]
@@ -416,9 +428,29 @@ final class DefaultHealthCheckerTests: XCTestCase {
       let checks = await env.checker.runAll()
       let row = try! XCTUnwrap(checks.first { $0.id == "disk.free" })
       XCTAssertEqual(row.severity, expected, "free = \(String(describing: free))")
-      XCTAssertEqual(env.storage.lastVolumeQuery, env.paths.archivesDir.path,
-                     "free space must be measured on the archives volume")
+      if expected == .warn || expected == .fail {
+        XCTAssertNotNil(row.remediation)
+      }
+      XCTAssertEqual(env.storage.lastVolumeQuery, env.paths.dataDir.path,
+                     "free space must be measured on the data-dir volume")
     }
+  }
+
+  func testFreeDisk_injectedThresholds() async {
+    let thresholds = StorageThresholds(archivesWarnBytes: .max, freeDiskWarnBytes: 300, freeDiskFailBytes: 100)
+    let cases: [(Int64, HealthSeverity)] = [(99, .fail), (100, .warn), (299, .warn), (300, .pass)]
+    for (free, expected) in cases {
+      let env = TestEnvironment.allHealthy(thresholds: thresholds)
+      env.storage.freeBytes = free
+      let checks = await env.checker.runAll()
+      XCTAssertEqual(checks.first { $0.id == "disk.free" }?.severity, expected, "free = \(free)")
+    }
+  }
+
+  func testStorageThresholds_defaults() {
+    XCTAssertEqual(StorageThresholds.defaults.archivesWarnBytes, 5_368_709_120)
+    XCTAssertEqual(StorageThresholds.defaults.freeDiskWarnBytes, 15_000_000_000)
+    XCTAssertEqual(StorageThresholds.defaults.freeDiskFailBytes, 5_000_000_000)
   }
 
   // MARK: Daemon version
@@ -517,7 +549,8 @@ private final class TestEnvironment {
     notifications: StubNotificationProbe,
     launchctl: StubLaunchctlProbe,
     initialConfig: SettingsConfig?,
-    expectedDaemonVersion: String?
+    expectedDaemonVersion: String?,
+    thresholds: StorageThresholds = .defaults
   ) {
     self.paths = paths
     self.files = files
@@ -540,11 +573,15 @@ private final class TestEnvironment {
       configLoader: { _ in holder.value },
       storage: storage,
       daemonVersionProbe: versionProbe,
-      expectedDaemonVersion: expectedDaemonVersion
+      expectedDaemonVersion: expectedDaemonVersion,
+      thresholds: thresholds
     )
   }
 
-  static func allHealthy(expectedDaemonVersion: String? = "0.6.2") -> TestEnvironment {
+  static func allHealthy(
+    expectedDaemonVersion: String? = "0.6.2",
+    thresholds: StorageThresholds = .defaults
+  ) -> TestEnvironment {
     let home = URL(fileURLWithPath: "/Users/test", isDirectory: true)
     let paths = HealthCheckPaths.defaults(home: home)
 
@@ -601,7 +638,8 @@ private final class TestEnvironment {
       notifications: notifications,
       launchctl: launchctl,
       initialConfig: SettingsConfig(),
-      expectedDaemonVersion: expectedDaemonVersion
+      expectedDaemonVersion: expectedDaemonVersion,
+      thresholds: thresholds
     )
   }
 }
