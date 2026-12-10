@@ -113,6 +113,14 @@ public final class ConfigFileStore: ConfigFileStoring {
           if let intValue = Int(parseString(value)), intValue >= 0 {
             config.minFreeDiskGB = min(intValue, 1_000_000)
           }
+        case "archive_max_bytes":
+          if let intValue = Int64(parseString(value)), intValue >= 0 {
+            config.archiveMaxBytes = intValue
+          }
+        case "archive_max_age_days":
+          if let intValue = Int(parseString(value)), intValue >= 0 {
+            config.archiveMaxAgeDays = min(intValue, 36_500)
+          }
         default:
           continue
         }
@@ -158,6 +166,8 @@ public final class ConfigFileStore: ConfigFileStoring {
     lines.append("keep_failed_snapshots = \(config.keepFailedSnapshots)")
     lines.append("auto_compact_recovered = \(config.autoCompactRecovered)")
     lines.append("min_free_disk_gb = \(config.minFreeDiskGB)")
+    lines.append("archive_max_bytes = \(config.archiveMaxBytes)")
+    lines.append("archive_max_age_days = \(config.archiveMaxAgeDays)")
     lines.append("")
     lines.append("[notifications]")
     lines.append("show = \(config.notifications.show)")

@@ -6,7 +6,8 @@ This page explains what an archive holds, what it costs on disk, and how to
 reclaim space. Nothing here ever touches `~/Library/Messages`; the daemon only
 reads from it.
 
-> Settings named below (`keep_failed_snapshots`, `auto_compact_recovered`, `min_free_disk_gb`, and the
+> Settings named below (`keep_failed_snapshots`, `auto_compact_recovered`, `min_free_disk_gb`,
+> `archive_max_bytes`, `archive_max_age_days`, and the
 > new `archive_retention` default) apply to daemons built from the release that
 > includes this policy. Installed daemons do not update themselves; see
 > [Upgrading the daemon](#upgrading-the-daemon).
@@ -75,6 +76,29 @@ example when the WAL had already been checkpointed away
   skips the `chat.db` clone for that event and records that it did so. The WAL
   and reports are still archived.
 
+## Retention caps
+
+After every archive the daemon prunes the `archives/` folder in three passes:
+
+1. **Count.** Archives beyond `archive_retention` (default 25), oldest first,
+   are deleted.
+2. **Age.** Archives taken more than `archive_max_age_days` ago (default 30) are
+   deleted. Age comes from the timestamp in the directory name. `0` turns the
+   age cap off.
+3. **Bytes.** While the archives together occupy more than `archive_max_bytes`
+   (default 5 GiB, `5368709120`), the oldest is deleted. `0` turns the byte cap
+   off.
+
+The archive the daemon has just written is never removed by any pass, and the
+newest archive is never removed by the age or byte caps.
+
+The byte cap counts **allocated** blocks (`st_blocks`), not logical file size.
+A compacted archive counts for its few KB, so the cap removes full clones
+first in practice. A `chat.db` clone counts in full even while it still shares
+blocks with the live database (see [Clone semantics](#clone-semantics-why-one-archive-is-cheaper-than-it-looks)), so the cap can delete archives a
+little earlier than strictly needed. It never lets the folder grow past the cap
+because of shared-block accounting.
+
 ## Reclaiming space
 
 In order of effort:
@@ -86,8 +110,9 @@ In order of effort:
    archives from older builds or with the setting off. Failed archives are skipped unless you confirm a second time
    that you want to force-compact them, because for those the clone may be the
    only remaining source.
-2. **Lower `archive_retention`.** The daemon deletes the oldest archives beyond
-   this count. The default is 25 (it was 100 in earlier builds).
+2. **Lower `archive_retention`, `archive_max_bytes` or `archive_max_age_days`.**
+   See [Retention caps](#retention-caps). The `archive_retention` default is 25
+   (it was 100 in earlier builds).
 3. **Set `keep_failed_snapshots = false`** (the default) so failed events do
    not keep a clone.
 4. **Delete archives by hand**, as below.
@@ -128,6 +153,8 @@ Restart the daemon after hand edits.
 | `keep_failed_snapshots` | `false` | Keep the `chat.db`/`-shm` copies of events that finally failed. |
 | `auto_compact_recovered` | `true` | Compact an archive once its text is recovered (keeps only the manifest, `recovery.json`, `recovery.stderr.txt` and `report.txt`). `false` keeps the full archive. |
 | `min_free_disk_gb` | `5` | Skip the `chat.db` clone when free space is below this many GB. |
+| `archive_max_bytes` | `5368709120` (5 GiB) | Delete the oldest archives while all archives together occupy more than this many allocated bytes. `0` disables. |
+| `archive_max_age_days` | `30` | Delete archives taken more than this many days ago. `0` disables. |
 
 ## Troubleshooting: "my disk filled up"
 
@@ -139,7 +166,7 @@ Restart the daemon after hand edits.
    daemon builds.
 3. Open App Doctor in the menu bar app. It reports the storage state and
    whether the running daemon is older than the app.
-4. Run Compact all, then lower `archive_retention`.
+4. Run Compact all, then lower `archive_retention` or `archive_max_bytes`.
 5. Upgrade the daemon if it is old (below).
 
 ### Upgrading the daemon
