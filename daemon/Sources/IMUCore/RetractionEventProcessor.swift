@@ -4,6 +4,8 @@ import Foundation
 /// the retry/terminal/slim policy is testable end to end.
 ///
 /// Policy per event:
+/// - GUID already has a recovered archive → report it, re-mark recovered, and
+///   archive nothing (a second clone would be ~1.1 GB of dead weight).
 /// - recovered → `markRecovered`, then compact (drop the chat.db family and
 ///   wal-history, keep manifest/recovery.json/report.txt) unless
 ///   `auto_compact_recovered` is off. A compaction failure is logged only; it
@@ -62,6 +64,19 @@ public struct RetractionEventProcessor {
     _ event: RetractionDetected,
     onComplete: (RecoveryComplete) -> Void = { _ in }
   ) throws -> Outcome {
+    // Already recovered (dedup state lost, e.g. a failed state.json save before
+    // a restart): re-archiving would mint a second full chat.db clone, since a
+    // recovered archive is never reused. Report the one we have instead.
+    if let recoveredDir = archivePipeline.recoveredArchive(forGUID: event.guid) {
+      log("already recovered guid=\(event.guid) archive_dir=\(recoveredDir.lastPathComponent)")
+      do {
+        try detector.markRecovered(guid: event.guid)
+      } catch {
+        log("dedup state save failed guid=\(event.guid) error=\(error.localizedDescription)")
+      }
+      return .recovered(archiveDir: recoveredDir)
+    }
+
     let complete: RecoveryComplete
     do {
       // ArchivePipeline copies the rolling WAL buffer into the archive itself,
