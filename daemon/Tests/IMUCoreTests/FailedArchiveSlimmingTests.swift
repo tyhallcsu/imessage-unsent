@@ -410,30 +410,46 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     XCTAssertFalse(defaults.keepFailedSnapshots)
     XCTAssertTrue(defaults.autoCompactRecovered)
     XCTAssertEqual(defaults.minFreeDiskGB, 5)
+    XCTAssertEqual(defaults.archiveMaxBytes, 5 * 1024 * 1024 * 1024)
+    XCTAssertEqual(defaults.archiveMaxAgeDays, 30)
 
     let parsed = ConfigStore.parse(
       """
       keep_failed_snapshots = true
       auto_compact_recovered = false
       min_free_disk_gb = 12
+      archive_max_bytes = 1073741824
+      archive_max_age_days = 0
       """
     )
     XCTAssertTrue(parsed.keepFailedSnapshots)
     XCTAssertFalse(parsed.autoCompactRecovered)
     XCTAssertEqual(parsed.minFreeDiskGB, 12)
+    XCTAssertEqual(parsed.archiveMaxBytes, 1_073_741_824)
+    XCTAssertEqual(parsed.archiveMaxAgeDays, 0)
 
     let invalid = ConfigStore.parse(
       """
       keep_failed_snapshots = "maybe"
       auto_compact_recovered = "maybe"
       min_free_disk_gb = -3
+      archive_max_bytes = -1
+      archive_max_age_days = -7
       """
     )
     XCTAssertFalse(invalid.keepFailedSnapshots)
     XCTAssertTrue(invalid.autoCompactRecovered)
     XCTAssertEqual(invalid.minFreeDiskGB, 5)
+    XCTAssertEqual(invalid.archiveMaxBytes, DaemonConfig.defaultArchiveMaxBytes)
+    XCTAssertEqual(invalid.archiveMaxAgeDays, 30)
 
-    let roundTrip = DaemonConfig(keepFailedSnapshots: true, autoCompactRecovered: false, minFreeDiskGB: 0)
+    let roundTrip = DaemonConfig(
+      keepFailedSnapshots: true,
+      autoCompactRecovered: false,
+      minFreeDiskGB: 0,
+      archiveMaxBytes: 0,
+      archiveMaxAgeDays: 7
+    )
     XCTAssertEqual(ConfigStore.parse(ConfigStore.serialize(roundTrip)), roundTrip)
   }
 

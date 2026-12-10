@@ -44,6 +44,16 @@ public struct ArchivePipeline {
   public let archivesDir: URL
   public let recoverScriptURL: URL
   public let retentionLimit: Int
+  /// Cap on the archives directory's ALLOCATED bytes (#189). Once the count cap
+  /// has run, the oldest archives are deleted until the total fits. `0` disables.
+  public let maxArchiveBytes: Int64
+  /// Archives detected longer ago than this many days are deleted (#189). `0`
+  /// disables.
+  public let maxArchiveAgeDays: Int
+  /// Allocated bytes under an archive directory. Injectable for tests.
+  public let allocatedSizeProbe: (URL) -> Int64
+  /// The clock age pruning measures against. Injectable for tests.
+  public let now: () -> Date
   /// Wall-clock budget for a single `recover.sh` run before it is terminated.
   public let recoveryTimeout: TimeInterval
   /// Grace period after SIGTERM (and after SIGKILL) before we stop waiting.
@@ -77,6 +87,10 @@ public struct ArchivePipeline {
     archivesDir: URL,
     recoverScriptURL: URL = defaultRecoverScriptURL(),
     retentionLimit: Int = 100,
+    maxArchiveBytes: Int64 = 0,
+    maxArchiveAgeDays: Int = 0,
+    allocatedSizeProbe: @escaping (URL) -> Int64 = ArchivePipeline.allocatedSize(of:),
+    now: @escaping () -> Date = Date.init,
     recoveryTimeout: TimeInterval = 120,
     terminationGrace: TimeInterval = 5,
     outputByteCap: Int = 4 * 1024 * 1024,
@@ -89,6 +103,10 @@ public struct ArchivePipeline {
     self.archivesDir = archivesDir
     self.recoverScriptURL = recoverScriptURL
     self.retentionLimit = retentionLimit
+    self.maxArchiveBytes = maxArchiveBytes
+    self.maxArchiveAgeDays = maxArchiveAgeDays
+    self.allocatedSizeProbe = allocatedSizeProbe
+    self.now = now
     self.recoveryTimeout = recoveryTimeout
     self.terminationGrace = terminationGrace
     self.outputByteCap = outputByteCap
@@ -147,7 +165,7 @@ public struct ArchivePipeline {
     let recovery = runRecovery(event: event, archiveDir: archiveDir, walOnly: lowDisk)
     manifest.recovery = recovery.manifest
     try writeManifest(manifest, to: archiveDir)
-    try pruneArchives()
+    try pruneArchives(protecting: archiveDir)
 
     return RecoveryComplete(
       archiveDir: archiveDir,
@@ -255,12 +273,33 @@ public struct ArchivePipeline {
     }
   }
 
-  public func pruneArchives() throws {
-    guard retentionLimit >= 0, fileManager.fileExists(atPath: archivesDir.path) else {
+  /// Bounds `archivesDir` by count, then age, then allocated bytes (#189).
+  ///
+  /// `protecting` (the archive this run just wrote, which a retry may have
+  /// placed in an older directory) is never removed, and the newest archive is
+  /// never removed by the age or byte caps. The byte cap sums allocated blocks, not logical size: a
+  /// compacted archive counts for its few KB, and a `chat.db` clone counts in
+  /// full even while it still shares blocks with the live database, so the cap
+  /// errs towards freeing more, never less.
+  ///
+  /// `protecting` is left out of the byte total: it is pruned before the caller
+  /// compacts or slims it, so its full `chat.db` clone is about to shrink. Counting
+  /// it would make one large clone delete every older archive, including compacted
+  /// ones that hold the only copy of recovered text, without ever meeting the cap.
+  /// It is counted from the next run on, once it is just another archive.
+  ///
+  /// The byte cap removes archives still holding a full clone before any smaller
+  /// one, oldest first within each group. A compacted archive is the only copy of
+  /// its recovered text and frees next to nothing, so it goes only when deleting
+  /// every unprotected clone still leaves the total over the cap, and only when
+  /// deleting them can bring the total under it (protected archives still count,
+  /// so a protected clone alone over the cap leaves every compacted archive).
+  public func pruneArchives(protecting: URL? = nil) throws {
+    guard fileManager.fileExists(atPath: archivesDir.path) else {
       return
     }
 
-    let archiveURLs = try fileManager.contentsOfDirectory(
+    var archiveURLs = try fileManager.contentsOfDirectory(
       at: archivesDir,
       includingPropertiesForKeys: [.isDirectoryKey],
       options: [.skipsHiddenFiles]
@@ -270,9 +309,107 @@ public struct ArchivePipeline {
     }
     .sorted { $0.lastPathComponent > $1.lastPathComponent }
 
-    for url in archiveURLs.dropFirst(retentionLimit) {
-      try fileManager.removeItem(at: url)
+    let protectingName = protecting?.lastPathComponent
+    if retentionLimit >= 0 {
+      // `protecting` survives the count cap too: the caller still returns and
+      // may compact it.
+      for url in archiveURLs.dropFirst(retentionLimit) where url.lastPathComponent != protectingName {
+        try fileManager.removeItem(at: url)
+      }
+      archiveURLs = archiveURLs.enumerated()
+        .filter { $0.offset < retentionLimit || $0.element.lastPathComponent == protectingName }
+        .map(\.element)
     }
+
+    let protectedNames = Set([archiveURLs.first?.lastPathComponent, protectingName].compactMap { $0 })
+    func isProtected(_ url: URL) -> Bool {
+      protectedNames.contains(url.lastPathComponent)
+    }
+
+    if maxArchiveAgeDays > 0 {
+      let cutoff = now().addingTimeInterval(-TimeInterval(maxArchiveAgeDays) * 86_400)
+      var kept: [URL] = []
+      for url in archiveURLs {
+        if !isProtected(url), let created = archiveDate(of: url), created < cutoff {
+          try fileManager.removeItem(at: url)
+        } else {
+          kept.append(url)
+        }
+      }
+      archiveURLs = kept
+    }
+
+    if maxArchiveBytes > 0 {
+      let sizes = archiveURLs.map { $0.lastPathComponent == protectingName ? 0 : allocatedSizeProbe($0) }
+      var total = sizes.reduce(0, +)
+      // Full clones go first, oldest first; only then the small archives, oldest
+      // first. Protected archives stay and keep counting towards `total`.
+      var removed = Set<Int>()
+      for clonesOnly in [true, false] {
+        if !clonesOnly {
+          // A compacted archive is the only copy of its recovered text. Delete
+          // them only if that can actually meet the cap; when protected clones
+          // alone exceed it, keep them all.
+          let deletable = archiveURLs.indices
+            .filter { !isProtected(archiveURLs[$0]) && !removed.contains($0) }
+            .reduce(Int64(0)) { $0 + sizes[$1] }
+          if total - deletable > maxArchiveBytes { break }
+        }
+        var index = archiveURLs.count - 1
+        while total > maxArchiveBytes, index >= 0 {
+          let url = archiveURLs[index]
+          if !isProtected(url), !removed.contains(index),
+             !clonesOnly || sizes[index] >= Self.fullCloneMinBytes {
+            try fileManager.removeItem(at: url)
+            total -= sizes[index]
+            removed.insert(index)
+          }
+          index -= 1
+        }
+      }
+    }
+  }
+
+  /// Allocated size from which the byte cap treats an archive as still holding a
+  /// full `chat.db` clone. Everything else in an archive (WAL, `wal-history/`,
+  /// reports) stays well below this; see docs/disk-usage.md.
+  static let fullCloneMinBytes: Int64 = 64 * 1_048_576
+
+  /// When the archive was taken: the timestamp in its directory name, else the
+  /// directory's creation date. `nil` (never age-pruned) when neither is known.
+  func archiveDate(of url: URL) -> Date? {
+    let name = url.lastPathComponent
+    let stampLength = "yyyy-MM-ddTHHmmssZ".count
+    if name.count > stampLength,
+       let date = DateFormatter.archiveName.date(from: String(name.prefix(stampLength))) {
+      return date
+    }
+    return try? url.resourceValues(forKeys: [.creationDateKey]).creationDate
+  }
+
+  /// Sum of allocated bytes (`st_blocks`, via `totalFileAllocatedSize`) of every
+  /// regular file under `url`, i.e. what the archive really occupies rather than
+  /// its logical size. See `pruneArchives` for how clones are counted.
+  public static func allocatedSize(of url: URL) -> Int64 {
+    let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+    guard let enumerator = FileManager.default.enumerator(
+      at: url,
+      includingPropertiesForKeys: keys,
+      options: []
+    ) else {
+      return 0
+    }
+    var total: Int64 = 0
+    for case let fileURL as URL in enumerator {
+      guard
+        let values = try? fileURL.resourceValues(forKeys: Set(keys)),
+        values.isRegularFile == true
+      else {
+        continue
+      }
+      total += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
+    }
+    return total
   }
 
   public static func archiveDirectoryName(date: Date, rowid: Int64) -> String {

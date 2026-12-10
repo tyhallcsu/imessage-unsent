@@ -86,6 +86,8 @@ final class WatcherDaemon {
     archivePipeline = ArchivePipeline(
       archivesDir: archivesDir,
       retentionLimit: config.archiveRetention,
+      maxArchiveBytes: config.archiveMaxBytes,
+      maxArchiveAgeDays: config.archiveMaxAgeDays,
       walSnapshotter: snapshotter,
       minFreeDiskBytes: Int64(config.minFreeDiskGB) * 1_000_000_000
     )

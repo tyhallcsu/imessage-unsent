@@ -79,10 +79,14 @@ final class ConfigFileStoreTests: XCTestCase {
     keep_failed_snapshots = true
     auto_compact_recovered = false
     min_free_disk_gb = 12
+    archive_max_bytes = 1073741824
+    archive_max_age_days = 0
     """)
     XCTAssertTrue(parsed.keepFailedSnapshots)
     XCTAssertFalse(parsed.autoCompactRecovered)
     XCTAssertEqual(parsed.minFreeDiskGB, 12)
+    XCTAssertEqual(parsed.archiveMaxBytes, 1_073_741_824)
+    XCTAssertEqual(parsed.archiveMaxAgeDays, 0)
     XCTAssertEqual(ConfigFileStore.parse(ConfigFileStore.serialize(parsed)), parsed)
 
     let defaults = SettingsConfig()
@@ -92,6 +96,15 @@ final class ConfigFileStoreTests: XCTestCase {
     XCTAssertFalse(defaults.keepFailedSnapshots)
     XCTAssertTrue(defaults.autoCompactRecovered)
     XCTAssertEqual(defaults.minFreeDiskGB, 5)
+    XCTAssertEqual(defaults.archiveMaxBytes, 5 * 1024 * 1024 * 1024)
+    XCTAssertEqual(defaults.archiveMaxAgeDays, 30)
+
+    let invalid = ConfigFileStore.parse("""
+    archive_max_bytes = -1
+    archive_max_age_days = -7
+    """)
+    XCTAssertEqual(invalid.archiveMaxBytes, defaults.archiveMaxBytes)
+    XCTAssertEqual(invalid.archiveMaxAgeDays, defaults.archiveMaxAgeDays)
   }
 
   func testPreviewCharsIsClampedTo0To200() {

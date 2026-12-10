@@ -26,6 +26,12 @@ public struct DaemonConfig: Equatable {
   /// Below this many GB (10^9 bytes) free on the archives volume, the daemon
   /// skips the chat.db clone and runs recover.sh in WAL-only mode. `0` disables.
   public var minFreeDiskGB: Int
+  /// Cap on the archives directory's allocated bytes; the oldest archives are
+  /// deleted until it fits (#189). Default 5 GiB. `0` disables.
+  public var archiveMaxBytes: Int64
+  /// Archives older than this many days are deleted (#189). Default 30. `0`
+  /// disables.
+  public var archiveMaxAgeDays: Int
   public var notifications: NotificationConfig
   public var experimental: ExperimentalConfig
 
@@ -37,6 +43,8 @@ public struct DaemonConfig: Equatable {
     keepFailedSnapshots: Bool = false,
     autoCompactRecovered: Bool = true,
     minFreeDiskGB: Int = 5,
+    archiveMaxBytes: Int64 = DaemonConfig.defaultArchiveMaxBytes,
+    archiveMaxAgeDays: Int = 30,
     notifications: NotificationConfig = NotificationConfig(),
     experimental: ExperimentalConfig = ExperimentalConfig()
   ) {
@@ -47,9 +55,13 @@ public struct DaemonConfig: Equatable {
     self.keepFailedSnapshots = keepFailedSnapshots
     self.autoCompactRecovered = autoCompactRecovered
     self.minFreeDiskGB = minFreeDiskGB
+    self.archiveMaxBytes = archiveMaxBytes
+    self.archiveMaxAgeDays = archiveMaxAgeDays
     self.notifications = notifications
     self.experimental = experimental
   }
+
+  public static let defaultArchiveMaxBytes: Int64 = 5 * 1024 * 1024 * 1024
 }
 
 public struct NotificationConfig: Equatable {
@@ -144,6 +156,8 @@ public struct ConfigStore {
     lines.append("keep_failed_snapshots = \(config.keepFailedSnapshots)")
     lines.append("auto_compact_recovered = \(config.autoCompactRecovered)")
     lines.append("min_free_disk_gb = \(config.minFreeDiskGB)")
+    lines.append("archive_max_bytes = \(config.archiveMaxBytes)")
+    lines.append("archive_max_age_days = \(config.archiveMaxAgeDays)")
     lines.append("")
     lines.append("[notifications]")
     lines.append("show = \(config.notifications.show)")
@@ -270,6 +284,15 @@ public struct ConfigStore {
         // and an absurd one must not overflow the byte conversion.
         if let value = Int(parseString(parts[1])), value >= 0 {
           config.minFreeDiskGB = min(value, 1_000_000)
+        }
+      case "archive_max_bytes":
+        // A negative value is a typo; keep the default rather than disabling.
+        if let value = Int64(parseString(parts[1])), value >= 0 {
+          config.archiveMaxBytes = value
+        }
+      case "archive_max_age_days":
+        if let value = Int(parseString(parts[1])), value >= 0 {
+          config.archiveMaxAgeDays = min(value, 36_500)
         }
       default:
         continue
