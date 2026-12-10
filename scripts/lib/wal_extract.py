@@ -32,6 +32,15 @@ bytes apart). A hit embedded mid-value in a longer TEXT column (a tapback's
 skipped before the heuristic can read a neighbouring row's bytes. In a real WAL the heuristic scan also stops at the end of the
 page holding the GUID, so it never reads into the next frame.
 
+A record too big for its leaf page keeps only a local prefix on the page;
+the rest of the payload sits on a chain of overflow pages (each: a 4-byte
+big-endian next-page number, then `usable - 4` payload bytes; 0 ends the
+chain). The record-header path follows that chain through the other frames of
+the same WAL (and, optionally, a fallback database file), so long messages are
+reassembled and decoded like short ones. A chain that cannot be completed —
+a page absent from the WAL, a cycle, a chain longer than the record declares —
+yields nothing for that value and is counted as `overflow_unfollowed`.
+
 `extract_candidates` still returns `(offset, text)` pairs; each pair is a
 `Candidate` carrying an extra `text_source` attribute (`"text"` or
 `"attributedBody"`) that tuple-unpacking callers never see.
@@ -41,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import json
 import os
 import re
@@ -84,6 +94,14 @@ _GUID_SHAPED = re.compile(
 _ASSOCIATED_GUID_PREFIX = re.compile(rb"(?:p:\d+/|bp:)$")
 
 _WAL_MAGICS = (0x377F0682, 0x377F0683)
+_WAL_HEADER_SIZE = 32
+_WAL_FRAME_HEADER_SIZE = 24
+_SQLITE_DB_MAGIC = b"SQLite format 3\x00"
+
+# Upper bound on overflow pages followed for one record (16 MiB of payload at
+# 4 KB pages). The hop count is also capped by the record's declared payload
+# size; this only stops a corrupt header from declaring an absurd one.
+_MAX_OVERFLOW_PAGES = 4096
 
 TEXT_SOURCE_INLINE = "text"
 TEXT_SOURCE_ATTRIBUTED_BODY = "attributedBody"
@@ -115,10 +133,19 @@ def extract_candidates(
     guid: str,
     window: int = DEFAULT_WINDOW,
     warn: bool = True,
+    fallback_db: Path | None = None,
+    stats: dict[str, int] | None = None,
 ) -> list[Candidate]:
+    """GUID-adjacent text candidates in `wal_path`.
+
+    `fallback_db` (optional) is a database file, e.g. the archived chat.db
+    snapshot, read for overflow pages that no WAL frame holds. `stats`
+    (optional) is filled with per-scan counters; see `_new_stats`.
+    """
     data = wal_path.read_bytes()
     needle = guid.encode("utf-8")
     page_size = _wal_page_size(data)
+    pages: _PageSource | None = None
     hits: list[int] = []
     start = 0
     while True:
@@ -133,6 +160,7 @@ def extract_candidates(
     truncated_hits = 0
     eof_hits = 0
     overflow_hits = 0
+    counts = _new_stats()
 
     def emit(offset: int, text: str | None, text_source: str) -> None:
         if not text or not any(char.isprintable() for char in text):
@@ -154,31 +182,62 @@ def extract_candidates(
             columns, guid_index, header_start = record
             if not _is_message_shaped(columns, guid_index):
                 continue
+            counts["message_hits"] += 1
             record_size = columns[-1][1] + columns[-1][2] - header_start
-            limit = min(len(data), header_start + _local_payload_size(record_size, page_size))
+            local = _local_payload_size(record_size, page_size)
+            limit = min(len(data), header_start + local)
+
+            # Full payload (local part + overflow chain) when the record
+            # spills off its leaf page and the chain can be followed.
+            payload: bytes | None = None
+            unfollowed = False
+            if local < record_size and header_start + local + 4 <= len(data):
+                if pages is None:
+                    pages = _PageSource(data, page_size, fallback_db)
+                payload = _reassemble_payload(data, offset, header_start, local, record_size, pages, counts)
+                if payload is None:
+                    unfollowed = True
+                    counts["overflow_unfollowed"] += 1
+                else:
+                    counts["overflow_followed"] += 1
+
+            def value(start: int, size: int) -> tuple[bytes, bool]:
+                """(bytes, complete) of a column that begins at file offset `start`."""
+                if payload is not None:
+                    rel = start - header_start
+                    return payload[rel : rel + size], True
+                end = start + size
+                return data[start : min(end, limit)], end <= limit
 
             text_type, text_start, text_size = columns[guid_index + 1]
             if text_type != 0 and text_size > 0:
-                text_end = text_start + text_size
-                if text_end > limit:
-                    if text_end > len(data) and limit == len(data):
+                raw, complete = value(text_start, text_size)
+                if not complete:
+                    if text_start + text_size > len(data) and limit == len(data):
                         eof_hits += 1
                     else:
                         overflow_hits += 1
                 else:
-                    emit(offset, _decode_exact(data[text_start:text_end]), TEXT_SOURCE_INLINE)
+                    emit(offset, _decode_exact(raw), TEXT_SOURCE_INLINE)
 
             for col_type, col_start, col_size in columns[guid_index + 2 :]:
                 if col_type < 12 or col_type % 2 or col_size < len(TYPEDSTREAM_MARKER):
                     continue
-                if data[col_start : col_start + len(TYPEDSTREAM_MARKER)] != TYPEDSTREAM_MARKER:
+                raw, complete = value(col_start, col_size)
+                if raw[: len(TYPEDSTREAM_MARKER)] != TYPEDSTREAM_MARKER:
                     continue
-                blob_end = col_start + col_size
-                body = decode_nsstring_strict(data[col_start : min(blob_end, limit)])
-                if body is None and blob_end > limit:
+                body = decode_nsstring_strict(raw)
+                if body is None and not complete:
                     overflow_hits += 1
                 emit(offset, body, TEXT_SOURCE_ATTRIBUTED_BODY)
                 break
+            if unfollowed and warn:
+                print(
+                    f"wal_extract: overflow_unfollowed: GUID hit at offset {offset} "
+                    f"spills onto an overflow chain that could not be completed "
+                    f"from this WAL (page missing, cyclic or reused).",
+                    file=sys.stderr,
+                )
             continue
 
         if _ASSOCIATED_GUID_PREFIX.search(data, max(0, offset - 16), offset) or _embedded_in_text(
@@ -195,6 +254,8 @@ def extract_candidates(
             # overflow page this byte scan cannot follow.
             if _looks_like_text(after):
                 overflow_hits += 1
+                # No record header, so no overflow pointer to follow.
+                counts["overflow_unfollowed"] += 1
             continue
         if end < 0:
             # No next-column marker within the window. Distinguish a real
@@ -244,7 +305,159 @@ def extract_candidates(
             f"extractable from this frame.",
             file=sys.stderr,
         )
+    counts["truncated"] = truncated_hits
+    counts["eof"] = eof_hits
+    if stats is not None:
+        stats.update(counts)
     return results
+
+
+def _new_stats() -> dict[str, int]:
+    """Counters reported through `stats` / `--stats-json`.
+
+    - message_hits: GUID hits that located a `message` row header.
+    - overflow_followed: rows whose overflow chain was reassembled.
+    - overflow_unfollowed: rows (or header-less hits) whose value spilled onto
+      overflow pages that could not be followed. recover.sh turns a scan with
+      no candidates and a non-zero count into `overflow_unfollowed`.
+    - overflow_db_pages: overflow pages read from the fallback database.
+    - truncated / eof: the existing scan-window and torn-frame drops.
+    """
+    return {
+        "message_hits": 0,
+        "overflow_followed": 0,
+        "overflow_unfollowed": 0,
+        "overflow_db_pages": 0,
+        "truncated": 0,
+        "eof": 0,
+    }
+
+
+class _PageSource:
+    """Page images by page number: WAL frames first, then a fallback DB file.
+
+    A page number can appear in many frames of one WAL (every transaction that
+    touched it appends a new image). For a record found in frame F the chain
+    is read from the newest image at or before the first commit frame at or
+    after F — the database state the record itself belongs to, since SQLite
+    writes a row's overflow pages in the same transaction as its leaf (or an
+    earlier one). Only when no such frame exists does a later frame win, then
+    the fallback database. Risk: a page freed and reused by a later
+    transaction carries foreign bytes in its later images, and a WAL that
+    wrapped (restarted from the top with new salts) breaks the file-order ==
+    time-order assumption. `_reassemble_payload` rejects a chain whose links
+    or terminator don't match the record's declared length, and strict
+    decoding rejects most remaining garbage, but cannot rule it out.
+    """
+
+    def __init__(self, data: bytes, page_size: int | None, fallback_db: Path | None):
+        self.data = data
+        self.page_size = page_size
+        self.frames: dict[int, list[int]] = {}
+        self.commits: list[int] = []
+        self.frame_count = 0
+        if page_size is not None:
+            frame_size = _WAL_FRAME_HEADER_SIZE + page_size
+            self.frame_count = max(0, (len(data) - _WAL_HEADER_SIZE) // frame_size)
+            for index in range(self.frame_count):
+                at = _WAL_HEADER_SIZE + index * frame_size
+                pgno, commit = struct.unpack(">II", data[at : at + 8])
+                if pgno:
+                    self.frames.setdefault(pgno, []).append(index)
+                if commit:
+                    self.commits.append(index)
+        self.db_path: Path | None = None
+        if fallback_db is not None and page_size is not None:
+            try:
+                with fallback_db.open("rb") as handle:
+                    header = handle.read(100)
+            except OSError:
+                header = b""
+            if len(header) >= 100 and header.startswith(_SQLITE_DB_MAGIC):
+                db_page_size = struct.unpack(">H", header[16:18])[0]
+                if db_page_size == 1:
+                    db_page_size = 65536
+                if db_page_size == page_size:
+                    self.db_path = fallback_db
+
+    def horizon(self, offset: int) -> int:
+        """Index of the commit frame closing the transaction holding `offset`."""
+        if self.page_size is None or offset < _WAL_HEADER_SIZE:
+            return self.frame_count - 1
+        frame = (offset - _WAL_HEADER_SIZE) // (_WAL_FRAME_HEADER_SIZE + self.page_size)
+        at = bisect.bisect_left(self.commits, frame)
+        return self.commits[at] if at < len(self.commits) else self.frame_count - 1
+
+    def page(self, pgno: int, horizon: int) -> tuple[bytes | None, bool]:
+        """(page image, came_from_fallback_db) for `pgno`, or (None, False)."""
+        assert self.page_size is not None
+        indices = self.frames.get(pgno)
+        if indices:
+            at = bisect.bisect_right(indices, horizon)
+            index = indices[at - 1] if at else indices[-1]
+            start = _WAL_HEADER_SIZE + index * (_WAL_FRAME_HEADER_SIZE + self.page_size) + _WAL_FRAME_HEADER_SIZE
+            return self.data[start : start + self.page_size], False
+        if self.db_path is not None:
+            try:
+                with self.db_path.open("rb") as handle:
+                    handle.seek((pgno - 1) * self.page_size)
+                    image = handle.read(self.page_size)
+            except OSError:
+                return None, False
+            if len(image) == self.page_size:
+                return image, True
+        return None, False
+
+
+def _reassemble_payload(
+    data: bytes,
+    offset: int,
+    header_start: int,
+    local: int,
+    record_size: int,
+    pages: _PageSource,
+    counts: dict[str, int],
+) -> bytes | None:
+    """Local payload + overflow chain, exactly `record_size` bytes, or None.
+
+    None when the chain cannot be completed: the first-overflow pointer lies
+    outside the leaf page, a page is missing, a page repeats (cycle), a link
+    is 0 before the declared length is reached, or the last page's link is
+    not 0 (the chain is longer than the record says — a reused page). The hop
+    count is bounded by the declared length and `_MAX_OVERFLOW_PAGES`.
+    """
+    if pages.page_size is None:
+        return None
+    pointer_at = header_start + local
+    if pointer_at + 4 > _page_end(offset, pages.page_size):
+        return None
+    per_page = pages.page_size - 4  # usable size; Messages uses 0 reserved bytes
+    remaining = record_size - local
+    hops = -(-remaining // per_page)
+    if hops > _MAX_OVERFLOW_PAGES:
+        return None
+    horizon = pages.horizon(offset)
+    parts = [data[header_start:pointer_at]]
+    pgno = struct.unpack(">I", data[pointer_at : pointer_at + 4])[0]
+    seen: set[int] = set()
+    db_pages = 0
+    for _ in range(hops):
+        # Page 1 is the schema root, never an overflow page.
+        if pgno < 2 or pgno in seen:
+            return None
+        seen.add(pgno)
+        image, from_db = pages.page(pgno, horizon)
+        if image is None:
+            return None
+        db_pages += from_db
+        take = min(per_page, remaining)
+        parts.append(image[4 : 4 + take])
+        remaining -= take
+        pgno = struct.unpack(">I", image[:4])[0]
+    if pgno != 0:
+        return None
+    counts["overflow_db_pages"] += db_pages
+    return b"".join(parts)
 
 
 def _varint(data: bytes, pos: int, end: int) -> tuple[int, int] | None:
@@ -473,6 +686,18 @@ def main() -> int:
         default=DEFAULT_WINDOW,
         help=f"bytes after each GUID hit to scan for the text terminator (default {DEFAULT_WINDOW})",
     )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="fallback database file (e.g. the archived chat.db) for overflow pages missing from the WAL",
+    )
+    parser.add_argument(
+        "--stats-json",
+        type=Path,
+        default=None,
+        help="write scan counters (overflow_followed, overflow_unfollowed, ...) to this file as JSON",
+    )
     parser.add_argument("wal_path", type=Path)
     parser.add_argument("guid")
     args = parser.parse_args()
@@ -480,7 +705,12 @@ def main() -> int:
     if args.window <= 0:
         parser.error("--window must be a positive integer")
 
-    results = extract_candidates(args.wal_path, args.guid, window=args.window)
+    stats: dict[str, int] = {}
+    results = extract_candidates(
+        args.wal_path, args.guid, window=args.window, fallback_db=args.db, stats=stats
+    )
+    if args.stats_json is not None:
+        args.stats_json.write_text(json.dumps(stats, sort_keys=True) + "\n")
     if args.json:
         print(
             json.dumps(

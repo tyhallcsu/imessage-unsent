@@ -18,6 +18,7 @@ final class RecoveryFailureCategoryTests: XCTestCase {
     XCTAssertEqual(RecoveryFailureCategory.unknownHandle.rawValue, "unknown_handle")
     XCTAssertEqual(RecoveryFailureCategory.notInLocalWAL.rawValue, "not_in_local_wal")
     XCTAssertEqual(RecoveryFailureCategory.attachmentOnly.rawValue, "attachment_only")
+    XCTAssertEqual(RecoveryFailureCategory.overflowUnfollowed.rawValue, "overflow_unfollowed")
     XCTAssertEqual(RecoveryFailureCategory.scriptError.rawValue, "script_error")
     XCTAssertEqual(RecoveryFailureCategory.unknown.rawValue, "unknown")
   }
@@ -72,5 +73,20 @@ extension RecoveryFailureCategoryTests {
     let json = #"{"failure_category": "attachment_only"}"#.data(using: .utf8)!
     let decoded = try JSONDecoder().decode([String: RecoveryFailureCategory].self, from: json)
     XCTAssertEqual(decoded["failure_category"], .attachmentOnly)
+  }
+
+  /// recover.sh writes `overflow_unfollowed` when the row was found but its
+  /// overflow chain could not be completed. It must decode to its own case,
+  /// not `.unknown` ("Cause not determined").
+  func testOverflowUnfollowedDecodesAndHasItsOwnWording() throws {
+    let json = #"{"failure_category": "overflow_unfollowed"}"#.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode([String: RecoveryFailureCategory].self, from: json)
+    XCTAssertEqual(decoded["failure_category"], .overflowUnfollowed)
+    XCTAssertTrue(RecoveryFailureCategory.overflowUnfollowed.displayMessage.contains("overflow pages"))
+    XCTAssertNotEqual(
+      RecoveryFailureCategory.overflowUnfollowed.displayMessage,
+      RecoveryFailureCategory.unknown.displayMessage
+    )
+    XCTAssertNotNil(RecoveryFailureCategory.overflowUnfollowed.actionableHint)
   }
 }

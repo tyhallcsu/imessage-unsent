@@ -67,7 +67,8 @@ df -k / | awk 'NR==2 {print $4 " KB available"}'   # run before and after
 
 An archive is "failed" when recovery finished without recovered text, for
 example when the WAL had already been checkpointed away
-(`failure_category` is `wal_checkpointed` in `recovery.json`).
+(`failure_category` is `wal_checkpointed` in `recovery.json`), or when a long
+message's overflow chain could not be completed (`overflow_unfollowed`).
 
 - **No retries for clean diagnoses.** If `recover.sh` exits cleanly and reports
   a deterministic category, the daemon does not run it again. Earlier builds

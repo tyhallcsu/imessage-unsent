@@ -211,6 +211,14 @@ def test_specific_diagnosis_survives_history_scan(repo_root, tmp_path):
     assert payload["recovered"]["failure_category"] == "not_in_local_wal"
 
 
+def test_overflow_unfollowed_survives_history_scan(repo_root, tmp_path):
+    """recover.sh's overflow_unfollowed must not be refined into wal_buffer_miss."""
+    payload = _run_with_history(repo_root, tmp_path, [], 2, failure_category="overflow_unfollowed")
+    assert payload["recovered"]["failure_category"] == "overflow_unfollowed"
+    payload = _run_with_history(repo_root, tmp_path, [], 0, failure_category="overflow_unfollowed")
+    assert payload["recovered"]["failure_category"] == "overflow_unfollowed"
+
+
 def test_object_replacement_only_candidates_are_attachment_only(repo_root, tmp_path):
     payload = _run_with_history(
         repo_root, tmp_path,

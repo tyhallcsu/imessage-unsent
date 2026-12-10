@@ -209,6 +209,9 @@ MSI="$WORK/msi.bin"
 AB="$WORK/ab.bin"
 MSI_XML="$WORK/msi.xml"
 WAL_JSON="$WORK/wal-candidates.json"
+# wal_extract scan counters (overflow_followed / overflow_unfollowed, ...).
+WAL_STATS="$WORK/wal-stats.json"
+rm -f "$WAL_STATS"
 IPHONE_BACKUP_JSON="$WORK/iphone-backup.json"
 : > "$LOG"
 printf '{"enabled":false,"hit":false,"reason":"not requested"}\n' > "$IPHONE_BACKUP_JSON"
@@ -320,7 +323,7 @@ run_batch_mode() {
       text_b64=""
       if [[ -s "$WORK/chat.db-wal" ]]; then
         wal_json_path="$WORK/wal-$rowid.json"
-        imu_extract_from_wal_json "$WORK/chat.db-wal" "$guid" > "$wal_json_path"
+        imu_extract_from_wal_json "$WORK/chat.db-wal" "$guid" "$SNAP" > "$wal_json_path"
         IFS=$'\t' read -r wal_offset wal_length text_b64 <<< "$(batch_first_wal_result "$wal_json_path")"
       fi
       batch_append_record \
@@ -371,7 +374,7 @@ if [[ "$WAL_ONLY" == "1" ]]; then
   GUID="$GUID_ARG"
   log "[wal-only] no chat.db snapshot; scanning WAL bytes for GUID $GUID"
   if [[ -s "$WORK/chat.db-wal" ]]; then
-    imu_extract_from_wal_json "$WORK/chat.db-wal" "$GUID" > "$WAL_JSON"
+    imu_extract_from_wal_json "$WORK/chat.db-wal" "$GUID" "" "$WAL_STATS" > "$WAL_JSON"
   else
     log "  live WAL copy empty or missing"
     printf '[]\n' > "$WAL_JSON"
@@ -383,11 +386,17 @@ if [[ "$WAL_ONLY" == "1" ]]; then
       --guid "$GUID" \
       --live "$WORK/chat.db-wal" \
       --history-dir "$WORK/wal-history" \
+      --stats-json "$WAL_STATS" \
       > "$WAL_JSON"
   fi
-  # FAILURE_CATEGORY stays empty: json_report derives wal_checkpointed,
-  # wal_buffer_miss, attachment_only or unknown from the candidates and
-  # WAL_HISTORY_SCANNED.
+  # FAILURE_CATEGORY stays empty unless the row was found on an overflow chain
+  # no WAL copy could complete (overflow_unfollowed): json_report derives
+  # wal_checkpointed, wal_buffer_miss, attachment_only or unknown from the
+  # candidates and WAL_HISTORY_SCANNED.
+  if [[ "$(imu_wal_overflow_unfollowed "$WAL_STATS" "$WAL_JSON")" == "1" ]]; then
+    log "  message row found, but its text sits on an overflow chain no WAL copy could complete"
+    FAILURE_CATEGORY="overflow_unfollowed"
+  fi
   if [[ "$JSON_MODE" == "1" ]]; then
     json_report
   fi
@@ -579,8 +588,10 @@ else
   fi
   log "  GUID occurrences in WAL: $HIT_COUNT"
 
-  WAL_RESULTS=$(imu_extract_from_wal "$WAL" "$GUID")
-  imu_extract_from_wal_json "$WAL" "$GUID" > "$WAL_JSON"
+  # Long messages spill onto overflow pages; the extractor follows the chain
+  # through the WAL and falls back to the snapshot for pages no frame holds.
+  WAL_RESULTS=$(imu_extract_from_wal "$WAL" "$GUID" "$SNAP")
+  imu_extract_from_wal_json "$WAL" "$GUID" "$SNAP" "$WAL_STATS" > "$WAL_JSON"
   : > "$WORK/wal-hits.txt"
   if [[ -z "$WAL_RESULTS" ]]; then
     log "  No pre-retract text found in live chat.db-wal."
@@ -613,7 +624,7 @@ if [[ -d "$WAL_HISTORY_DIR" ]]; then
   while IFS= read -r -d '' HIST; do
     [[ -f "$HIST" ]] || continue
     WAL_HISTORY_SCANNED=$((WAL_HISTORY_SCANNED + 1))
-    HIST_RESULTS=$(imu_extract_from_wal "$HIST" "$GUID" 2>/dev/null || true)
+    HIST_RESULTS=$(imu_extract_from_wal "$HIST" "$GUID" "$SNAP" 2>/dev/null || true)
     if [[ -n "$HIST_RESULTS" ]]; then
       while IFS=$'\t' read -r off len text; do
         line="WAL_HISTORY $(basename "$HIST")  OFFSET $off  LEN $len  TEXT: '$text'"
@@ -631,7 +642,17 @@ if [[ -d "$WAL_HISTORY_DIR" ]]; then
     --guid "$GUID" \
     --live "$WAL" \
     --history-dir "$WAL_HISTORY_DIR" \
+    --db "$SNAP" \
+    --stats-json "$WAL_STATS" \
     > "$WAL_JSON"
+fi
+# The GUID's row was in a WAL copy but every value of it sat on an overflow
+# chain that could not be completed (chain page checkpointed or overwritten):
+# that is not a checkpoint of the row itself, so don't call it one.
+if [[ -z "$FAILURE_CATEGORY" || "$FAILURE_CATEGORY" == "wal_checkpointed" ]] \
+  && [[ "$(imu_wal_overflow_unfollowed "$WAL_STATS" "$WAL_JSON")" == "1" ]]; then
+  log "  message row found, but its text sits on an overflow chain no WAL copy could complete"
+  FAILURE_CATEGORY="overflow_unfollowed"
 fi
 hr
 

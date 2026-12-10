@@ -20,7 +20,7 @@ from pathlib import Path
 
 # Re-use the existing extractor.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from wal_extract import extract_candidates  # noqa: E402
+from wal_extract import _new_stats, extract_candidates  # noqa: E402
 
 
 def main() -> int:
@@ -30,7 +30,13 @@ def main() -> int:
                         help="Path to chat.db-wal copied into the archive")
     parser.add_argument("--history-dir", type=Path, required=True,
                         help="Directory of *.db-wal snapshots (may be empty)")
+    parser.add_argument("--db", type=Path, default=None,
+                        help="Fallback database (archived chat.db) for overflow pages missing from a WAL")
+    parser.add_argument("--stats-json", type=Path, default=None,
+                        help="Write wal_extract scan counters summed over every source to this file")
     args = parser.parse_args()
+    fallback_db = args.db if args.db is not None and args.db.is_file() else None
+    totals = _new_stats()
 
     sources: list[tuple[Path, str]] = []
     if args.live.is_file():
@@ -44,7 +50,11 @@ def main() -> int:
     merged: list[dict] = []
     for path, label in sources:
         try:
-            for candidate in extract_candidates(path, args.guid):
+            stats: dict[str, int] = {}
+            candidates = extract_candidates(path, args.guid, fallback_db=fallback_db, stats=stats)
+            for key, count in stats.items():
+                totals[key] = totals.get(key, 0) + count
+            for candidate in candidates:
                 offset, text = candidate
                 # Full-text dedup (F-L8): a live-WAL candidate must not
                 # suppress a DIFFERENT history-buffer text sharing its
@@ -65,6 +75,8 @@ def main() -> int:
         except OSError:
             continue
 
+    if args.stats_json is not None:
+        args.stats_json.write_text(json.dumps(totals, sort_keys=True) + "\n")
     json.dump(merged, sys.stdout, ensure_ascii=False)
     return 0
 

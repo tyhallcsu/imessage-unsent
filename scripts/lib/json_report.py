@@ -32,8 +32,9 @@ def derive_failure_category(
 ) -> str:
     """Pick recovered.failure_category when no text was recovered.
 
-    A specific diagnosis from recover.sh (unknown_handle, not_in_local_wal)
-    wins. `wal_checkpointed` is only recover.sh's "the live WAL had nothing"
+    A specific diagnosis from recover.sh (unknown_handle, not_in_local_wal,
+    overflow_unfollowed — the row was in a WAL but its text sat on an
+    overflow chain that could not be completed) wins and is kept verbatim. `wal_checkpointed` is only recover.sh's "the live WAL had nothing"
     and is refined here:
       - every candidate is U+FFFC only     -> attachment_only (no text body)
       - wal-history snapshots were scanned -> wal_buffer_miss (buffer checked too)
