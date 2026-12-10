@@ -179,6 +179,25 @@ public struct ArchivePipeline {
   /// recovered archive is never reused: re-archiving into it would overwrite
   /// recovery.json, the only durable copy of the text once the WAL moves on.
   func existingArchive(forGUID guid: String) -> (dir: URL, manifest: ArchiveManifest)? {
+    guard let match = newestArchive(forGUID: guid), !match.holdsRecoveredText else {
+      return nil
+    }
+    return (match.dir, match.manifest)
+  }
+
+  /// The archive that already holds recovered text for `guid`, if any. Lets a
+  /// re-delivered event (dedup state lost before a restart) report it instead
+  /// of minting a second full archive next to it.
+  public func recoveredArchive(forGUID guid: String) -> URL? {
+    guard let match = newestArchive(forGUID: guid), match.holdsRecoveredText else {
+      return nil
+    }
+    return match.dir
+  }
+
+  private func newestArchive(
+    forGUID guid: String
+  ) -> (dir: URL, manifest: ArchiveManifest, holdsRecoveredText: Bool)? {
     guard let urls = try? fileManager.contentsOfDirectory(
       at: archivesDir,
       includingPropertiesForKeys: [.isDirectoryKey],
@@ -197,14 +216,12 @@ public struct ArchivePipeline {
         continue
       }
       if manifest.recovery?.recovered == true {
-        return nil
+        return (url, manifest, true)
       }
       let recoveryURL = url.appendingPathComponent("recovery.json", isDirectory: false)
-      if let recoveryData = try? Data(contentsOf: recoveryURL),
-         RecoveredText.isPresent(inRecoveryJSON: recoveryData) {
-        return nil
-      }
-      return (url, manifest)
+      let hasText = (try? Data(contentsOf: recoveryURL))
+        .map { RecoveredText.isPresent(inRecoveryJSON: $0) } ?? false
+      return (url, manifest, hasText)
     }
     return nil
   }
