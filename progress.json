@@ -193,7 +193,7 @@
     { "id": 47, "task": "#192 WhatsApp delete-for-everyone research", "status": "done", "pr": 213, "merge": "69b3c81" },
     { "id": 48, "task": "Sync dashboard, HANDOFF, progress.json", "status": "done" },
     { "id": 49, "task": "#26 roadmap issue: add v0.6.3 milestones", "status": "pending" },
-    { "id": 50, "task": "Cut v0.6.4 after round 2", "status": "pending", "needs": "user OK" },
+    { "id": 50, "task": "Cut v0.6.4 after round 2", "status": "done", "evidence": "v0.6.4 published 2026-12-11 10:28Z as Latest (6 assets, ad-hoc signed); daemon 0.6.4 + app 0.6.4 installed, FDA re-toggled, 0 permission errors since 10:23:20Z, make doctor all PASS" },
     { "id": 51, "task": "wal_extract.py: follow SQLite overflow chains (long messages)", "status": "done", "evidence": "#217 merged bf57930; re-run on archive 440485 recovered all 5,784 chars from the archived WAL and both wal-history snapshots (2026-12-10)" },
     { "id": 52, "task": "Failure category overflow_unfollowed + warnings in report", "status": "done", "evidence": "#217: recover.sh + wal-stats.json; daemon/GUI enums + terminal category" },
     { "id": 53, "task": "Docs: disclose >4 KB message limit", "status": "done", "evidence": "#217: README Limitations + docs/recovery-vectors.md" }
