@@ -3,11 +3,16 @@
 Crash-safe state-of-record. If a session died mid-flight, start here, then **re-verify
 everything** — this file is a lead, not a fact.
 
-- **Last updated:** 2026-12-10
-- **Verified position:** `main` @ `bf57930`, v0.6.3 installed; 1 open PR (#210, needs a second human reviewer)
-- **Status:** round 3 merged (#217 overflow chains); next is v0.6.4 (needs OK) + reinstall
+- **Last updated:** 2026-12-11
+- **Verified position:** `main` @ `2df07cc` (tag `v0.6.4`), v0.6.4 installed; 1 open PR (#210, needs a second human reviewer)
+- **Status:** v0.6.4 released and installed; next: optional re-run on archive 440485, #210 review
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
+
+## Status 2026-12-11 — v0.6.4 released and installed
+
+- **#219 (`2df07cc`):** `Version.swift` → 0.6.4. Tag `v0.6.4` pushed; Release workflow green; published 10:28Z as Latest with 6 assets. Signing secrets absent, so artifacts are ad-hoc signed (`spctl` rejects; runs fine when not quarantined).
+- **Installed here:** `make daemon-install` from `v0.6.4`; user re-toggled Full Disk Access; daemon restarted 10:23:20Z, `version=0.6.4`, 0 permission errors since. Menu-bar app replaced with the release zip (sha256 OK, 0.6.4); the old 0.6.3 app was moved to the session scratchpad, not deleted. `make doctor`: all PASS (archives 65.6 MB, 19.2 GB free).
 
 ## Status 2026-12-10 — round 3: long messages (overflow chains)
 
@@ -122,7 +127,7 @@ they are missing, the viewer falls back to `progress.seed.json` and badges itsel
 
 ## Current next action
 
-**Cut v0.6.4** (needs your OK; ships #211, #215, #217), then `make daemon-install` + re-toggle Full Disk Access. Optionally re-run `recover.sh` on archive `2026-12-07T003325Z-440485` with the installed build so History shows the recovered text. #210 waits for a second human reviewer.
+v0.6.4 is out and installed. Optionally re-run `recover.sh` on archive `2026-12-07T003325Z-440485` with the installed build so History shows the recovered text. #210 waits for a second human reviewer.
 
 ## Do not do these without a human
 
