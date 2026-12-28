@@ -176,7 +176,7 @@ Restart the daemon after hand edits.
 | `keep_failed_snapshots` | `false` | Keep the `chat.db`/`-shm` copies of events that finally failed. |
 | `auto_compact_recovered` | `true` | Compact an archive once its text is recovered (keeps only the manifest, `recovery.json`, `recovery.stderr.txt` and `report.txt`). `false` keeps the full archive. |
 | `min_free_disk_gb` | `5` | Skip the `chat.db` clone when free space is below this many GB. |
-| `archive_max_bytes` | `5368709120` (5 GiB) | Delete the oldest archives while all archives together occupy more than this many allocated bytes. Archives holding recovered text, and failed ones still due a retry, only lose their `chat.db` clone. `0` disables. |
+| `archive_max_bytes` | `5368709120` (5 GiB) | Delete the oldest archives while all archives together occupy more than this many allocated bytes. Archives holding recovered text, and failed ones still due a retry (not yet final: retries left), only lose their `chat.db` clone. `0` disables. |
 | `archive_max_age_days` | `30` | Delete archives taken more than this many days ago. Archives holding recovered text are kept (only their `chat.db` clone is dropped). `0` disables. |
 
 ## Troubleshooting: "my disk filled up"

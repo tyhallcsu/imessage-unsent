@@ -14,6 +14,10 @@ enum WatcherDaemonError: Error, LocalizedError {
   }
 }
 
+private final class DetectorRef {
+  var detector: RetractionDetector?
+}
+
 final class WatcherDaemon {
   private let queue = DispatchQueue(label: "com.imu.watcher.daemon")
   private let stopSemaphore = DispatchSemaphore(value: 0)
@@ -23,6 +27,10 @@ final class WatcherDaemon {
   private var walWatcher: FSWatcher?
   private var walSnapshotter: WALSnapshotter?
   private var detector: RetractionDetector?
+  /// The detector as the pipeline's pruning sees it. Set once, before the first
+  /// pipeline run, and never cleared, so the pipeline queue never reads
+  /// `detector` while `stop()` clears it.
+  private let pruneDetector = DetectorRef()
   private var archivePipeline: ArchivePipeline?
   private var notifier: RecoveryNotifier?
   private var controlServer: ControlServer?
@@ -90,7 +98,11 @@ final class WatcherDaemon {
       maxArchiveAgeDays: config.archiveMaxAgeDays,
       walSnapshotter: snapshotter,
       minFreeDiskBytes: Int64(config.minFreeDiskGB) * 1_000_000_000,
-      log: { [weak self] message in self?.log(message) }
+      log: { [weak self] message in self?.log(message) },
+      // Pruning runs inside archive(), on the pipeline queue that also marks
+      // the detector. No detector means unknown: keep it as if a retry were
+      // pending.
+      retryPending: { [pruneDetector] guid in pruneDetector.detector?.isRetryPending(guid: guid) ?? true }
     )
 
     statusBoard.recordStart()
@@ -188,6 +200,7 @@ final class WatcherDaemon {
       stateStore: DetectorStateStore(logger: { [weak self] in self?.log($0) }),
       monitoringGraceWindow: monitoringGraceWindow
     )
+    pruneDetector.detector = detector
     lastWalSize = FSWatcher.fileSize(at: walURL)
     let watcher = FSWatcher(walURL: walURL) { [weak self] size in
       self?.handleWalChange(size: size)

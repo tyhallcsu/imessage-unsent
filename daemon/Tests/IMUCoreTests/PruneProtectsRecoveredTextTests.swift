@@ -163,6 +163,60 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
     }
   }
 
+  /// Review of #228: a retryable-looking manifest whose event the detector no
+  /// longer owes a retry (retries exhausted before the `retired` marker
+  /// existed, attempt count evicted, state reset) is final, so the clone pass
+  /// deletes it as before #228.
+  func testByteCapDeletesFailedCloneWhoseEventIsNoLongerPending() throws {
+    try makeArchive("2026-05-01T000000Z-1", kind: .retryPending, clone: true)
+    try makeArchive("2026-05-02T000000Z-2", kind: .noRecoveryYet, clone: true)
+    try makeArchive("2026-05-30T000000Z-3", kind: .plain, clone: false)
+    var asked: [String] = []
+
+    try makePipeline(maxBytes: 50 * 1_048_576, retryPending: { asked.append($0); return false })
+      .pruneArchives()
+
+    XCTAssertEqual(remaining(), ["2026-05-30T000000Z-3"])
+    XCTAssertTrue(asked.contains("synthetic-guid-2026-05-01T000000Z-1"), "\(asked)")
+  }
+
+  /// The same oracle answering "pending" still keeps (and slims) both.
+  func testByteCapKeepsFailedCloneTheDetectorStillOwesARetry() throws {
+    let pending = try makeArchive("2026-05-01T000000Z-1", kind: .retryPending, clone: true)
+    try makeArchive("2026-05-30T000000Z-2", kind: .plain, clone: false)
+
+    try makePipeline(maxBytes: 50 * 1_048_576, retryPending: { _ in true }).pruneArchives()
+
+    XCTAssertEqual(remaining(), ["2026-05-01T000000Z-1", "2026-05-30T000000Z-2"])
+    assertSlimmed(pending)
+  }
+
+  /// Small-archive pass: a retired failure (no clone left) is deletable and
+  /// goes before newer archives; one still due a retry stays.
+  func testByteCapSmallPassDeletesRetiredFailure() throws {
+    try makeArchive("2026-05-01T000000Z-1", kind: .retryPending, clone: false, retired: true)
+    try makeArchive("2026-05-02T000000Z-2", kind: .retryPending, clone: false)
+    try makeArchive("2026-05-30T000000Z-3", kind: .plain, clone: false)
+
+    try makePipeline(maxBytes: Self.smallBytes * 2 + Self.smallBytes / 2).pruneArchives()
+
+    XCTAssertEqual(remaining(), ["2026-05-02T000000Z-2", "2026-05-30T000000Z-3"])
+  }
+
+  /// Small-archive pass via the detector oracle.
+  func testByteCapSmallPassDeletesFailureWhoseEventIsNoLongerPending() throws {
+    try makeArchive("2026-05-01T000000Z-1", kind: .retryPending, clone: false)
+    try makeArchive("2026-05-02T000000Z-2", kind: .retryPending, clone: false)
+    try makeArchive("2026-05-30T000000Z-3", kind: .plain, clone: false)
+
+    try makePipeline(
+      maxBytes: Self.smallBytes * 2 + Self.smallBytes / 2,
+      retryPending: { $0 == "synthetic-guid-2026-05-02T000000Z-2" }
+    ).pruneArchives()
+
+    XCTAssertEqual(remaining(), ["2026-05-02T000000Z-2", "2026-05-30T000000Z-3"])
+  }
+
   // MARK: - Helpers
 
   private enum Kind {
@@ -181,7 +235,7 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
   }
 
   @discardableResult
-  private func makeArchive(_ name: String, kind: Kind, clone: Bool) throws -> URL {
+  private func makeArchive(_ name: String, kind: Kind, clone: Bool, retired: Bool? = nil) throws -> URL {
     let dir = archivesDir.appendingPathComponent(name, isDirectory: true)
     let fm = FileManager.default
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -227,7 +281,8 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
       snapshotStartedAt: "s",
       snapshotFinishedAt: "f",
       snapFiles: [:],
-      recovery: recovery
+      recovery: recovery,
+      retired: retired
     )
     try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"))
     return dir
@@ -238,7 +293,8 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
     maxBytes: Int64 = 0,
     maxAgeDays: Int = 0,
     fileManager: FileManager = .default,
-    log: @escaping (String) -> Void = { _ in }
+    log: @escaping (String) -> Void = { _ in },
+    retryPending: ((String) -> Bool)? = nil
   ) -> ArchivePipeline {
     ArchivePipeline(
       liveMessagesDir: root.appendingPathComponent("Messages", isDirectory: true),
@@ -254,7 +310,8 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
       now: { [now] in now },
       freeSpaceProbe: { _ in nil },
       fileManager: fileManager,
-      log: log
+      log: log,
+      retryPending: retryPending
     )
   }
 

@@ -208,6 +208,47 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     )
   }
 
+  /// Review of #228, sibling of the test above: the final attempt's archive()
+  /// threw, so the event was retired on the catch path. That archive is final
+  /// too and stays deletable by the byte cap.
+  func testByteCapDeletesArchiveRetiredAfterArchiveThrewOnTheFinalAttempt() throws {
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-threw")
+    let detector = try fixture.makeDetector()
+    let script = try makeScript("recover-crash.sh", body: "#!/usr/bin/env bash\nexit 3\n")
+    let processor = makeProcessor(detector: detector, script: script, keepFailedSnapshots: true)
+    for _ in 0..<2 {
+      _ = try runDetectCycle(detector: detector, processor: processor)
+    }
+    let dirs = try archiveDirectories()
+    XCTAssertEqual(dirs.count, 1)
+    let archive = try XCTUnwrap(dirs.first)
+    // Attempt 3 cannot move the previous WAL copy aside: archive() throws.
+    let history = archive.appendingPathComponent("wal-history", isDirectory: true)
+    try FileManager.default.removeItem(at: history)
+    try Data("blocker".utf8).write(to: history)
+
+    XCTAssertEqual(try runDetectCycle(detector: detector, processor: processor), [])
+    XCTAssertEqual(try detector.detect(), [], "the event is retired: nothing will ever retry it")
+    XCTAssertEqual(try readJSON(archive.appendingPathComponent("manifest.json"))["retired"] as? Bool, true)
+
+    let newer = archivesDir.appendingPathComponent("2099-01-01T000000Z-9", isDirectory: true)
+    try FileManager.default.createDirectory(at: newer, withIntermediateDirectories: true)
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: root.appendingPathComponent("unused", isDirectory: true),
+      archivesDir: archivesDir,
+      recoverScriptURL: script,
+      maxArchiveBytes: 50 * 1_048_576,
+      allocatedSizeProbe: { url in
+        FileManager.default.fileExists(atPath: url.appendingPathComponent("chat.db").path)
+          ? 100 * 1_048_576 : 10_000
+      },
+      freeSpaceProbe: { _ in nil }
+    )
+    try pipeline.pruneArchives()
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+  }
+
   func testRetryKeepsChatDBUntilTheFinalAttempt() throws {
     let fixture = try makeDetectorFixture(guid: "synthetic-guid-pending")
     let detector = try fixture.makeDetector()

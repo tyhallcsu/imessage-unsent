@@ -82,6 +82,11 @@ public struct ArchivePipeline {
   /// message text, only archive directory names and error codes.
   public let log: (String) -> Void
 
+  /// Whether the detector still owes `guid` a retry (a live attempt count).
+  /// `nil` when unknown: then only the manifest (`retired`, a terminal
+  /// diagnosis) can show that an unrecovered archive is final.
+  public let retryPending: ((String) -> Bool)?
+
   private let fileManager: FileManager
 
   public static let defaultMinFreeDiskBytes: Int64 = 5 * 1_000_000_000
@@ -102,7 +107,8 @@ public struct ArchivePipeline {
     minFreeDiskBytes: Int64 = ArchivePipeline.defaultMinFreeDiskBytes,
     freeSpaceProbe: @escaping (URL) -> Int64? = ArchivePipeline.volumeAvailableCapacity,
     fileManager: FileManager = .default,
-    log: @escaping (String) -> Void = { _ in }
+    log: @escaping (String) -> Void = { _ in },
+    retryPending: ((String) -> Bool)? = nil
   ) {
     self.liveMessagesDir = liveMessagesDir
     self.archivesDir = archivesDir
@@ -120,6 +126,7 @@ public struct ArchivePipeline {
     self.freeSpaceProbe = freeSpaceProbe
     self.fileManager = fileManager
     self.log = log
+    self.retryPending = retryPending
   }
 
   public static func volumeAvailableCapacity(for url: URL) -> Int64? {
@@ -245,6 +252,22 @@ public struct ArchivePipeline {
       .map { RecoveredText.isPresent(inRecoveryJSON: $0) } ?? false
   }
 
+  /// Record that the event behind `archiveDir` is final (recovered, terminal
+  /// diagnosis or retries exhausted): no further attempt will reuse it, so the
+  /// byte cap may delete it. Best effort; a missing manifest is left alone.
+  func markRetired(_ archiveDir: URL) throws {
+    let manifestURL = archiveDir.appendingPathComponent("manifest.json", isDirectory: false)
+    guard fileManager.fileExists(atPath: manifestURL.path) else {
+      return
+    }
+    var manifest = try JSONDecoder().decode(ArchiveManifest.self, from: Data(contentsOf: manifestURL))
+    guard manifest.retired != true else {
+      return
+    }
+    manifest.retired = true
+    try writeManifest(manifest, to: archiveDir)
+  }
+
   /// Prefix for earlier attempts' WAL copies kept under `wal-history/`.
   public static let priorAttemptWALPrefix = "attempt-"
 
@@ -311,8 +334,10 @@ public struct ArchivePipeline {
   /// text; it may be the only copy. When such an archive still holds a `chat.db`
   /// clone (it predates auto-compact, `auto_compact_recovered` is off, or
   /// compaction failed) they drop only `chat.db` and `chat.db-shm`. The byte cap
-  /// treats an unfinished failed archive (no recovery result yet, or a retryable
-  /// one) the same way, so a retry keeps the first attempt's WAL copies.
+  /// treats a failed archive still due a retry (no recovery result yet, or a
+  /// retryable one, and the event is not final) the same way, so a retry keeps
+  /// the first attempt's WAL copies. A final one (manifest `retired`, or
+  /// `retryPending` says no) is deletable as before.
   ///
   /// The byte cap works through archives still holding a full clone before any
   /// smaller one, oldest first within each group. Small archives are deleted
@@ -420,7 +445,8 @@ public struct ArchivePipeline {
     /// Holds recovered text: never deleted by the age or byte caps.
     case recovered
     /// A failed attempt that may still be retried (no recovery result, or a
-    /// retryable one): the byte cap slims it but never deletes it.
+    /// retryable one, and the event is not final): the byte cap slims it but
+    /// never deletes it.
     case retryable
     case deletable
   }
@@ -432,19 +458,25 @@ public struct ArchivePipeline {
     if holdsRecoveredText(manifest, in: url) {
       return .recovered
     }
-    guard let manifest, manifest.compactionState != "slimmed", manifest.compactionState != "compacted" else {
+    guard let manifest, manifest.compactionState != "slimmed", manifest.compactionState != "compacted",
+          manifest.retired != true else {
       return .deletable
     }
-    guard let recovery = manifest.recovery else {
-      return .retryable
-    }
-    let outcome = RecoveryComplete(
+    if let recovery = manifest.recovery, RecoveryComplete(
       archiveDir: url,
       recovered: recovery.recovered,
       exitCode: recovery.exitCode,
       failureCategory: recovery.failureCategory
-    )
-    return outcome.isTerminalDiagnosis ? .deletable : .retryable
+    ).isTerminalDiagnosis {
+      return .deletable
+    }
+    // A retryable-looking manifest cannot tell a pending retry from an
+    // exhausted one (or one whose event the detector dropped); the detector's
+    // state can.
+    if let retryPending, !retryPending(manifest.guid) {
+      return .deletable
+    }
+    return .retryable
   }
 
   private func holdsSlimmableFiles(_ url: URL) -> Bool {
@@ -783,6 +815,8 @@ public struct ArchiveManifest: Codable, Equatable {
   public var compactedAt: String?
   /// Why the chat.db clone was not taken (`"low_disk"`); `nil` when it was.
   public var snapshotSkippedReason: String?
+  /// `true` once the event is final and nothing will retry it; `nil` before.
+  public var retired: Bool?
 
   public static let snapshotSkippedLowDisk = "low_disk"
 
@@ -800,6 +834,7 @@ public struct ArchiveManifest: Codable, Equatable {
     case compactionState = "compaction_state"
     case compactedAt = "compacted_at"
     case snapshotSkippedReason = "snapshot_skipped_reason"
+    case retired
   }
 
   public init(
@@ -815,7 +850,8 @@ public struct ArchiveManifest: Codable, Equatable {
     recovery: ArchiveRecovery?,
     compactionState: String? = nil,
     compactedAt: String? = nil,
-    snapshotSkippedReason: String? = nil
+    snapshotSkippedReason: String? = nil,
+    retired: Bool? = nil
   ) {
     self.detectedAt = detectedAt
     self.rowid = rowid
@@ -830,6 +866,7 @@ public struct ArchiveManifest: Codable, Equatable {
     self.compactionState = compactionState
     self.compactedAt = compactedAt
     self.snapshotSkippedReason = snapshotSkippedReason
+    self.retired = retired
   }
 
   public init(from decoder: Decoder) throws {
@@ -853,6 +890,7 @@ public struct ArchiveManifest: Codable, Equatable {
     self.snapshotSkippedReason = try container.decodeIfPresent(
       String.self, forKey: .snapshotSkippedReason
     )
+    self.retired = try container.decodeIfPresent(Bool.self, forKey: .retired)
   }
 }
 
