@@ -4,7 +4,9 @@
 
 # imessage-unsent
 
-**Recover the original text of an iMessage another user "unsent" on macOS — by reading the SQLite WAL before it gets checkpointed.**
+**Investigate retracted iMessages on a Mac you own or administer with permission. Recovery depends on what remains in the local database and its write-ahead log.**
+
+[Latest release](https://github.com/tyhallcsu/imessage-unsent/releases/latest) · [Choose a download](#choose-a-download) · [Privacy and scope](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Verified: macOS 15 / Darwin 24.x](https://img.shields.io/badge/Verified-macOS%2015%20%2F%20Darwin%2024.x-black.svg)](#prerequisites)
@@ -18,9 +20,21 @@
 
 ---
 
-When someone unsends an iMessage on iOS 16+ / macOS 13+, Apple's client wipes the message body from `~/Library/Messages/chat.db` on both ends within ~2 minutes. The `text` and `attributedBody` columns are nulled; `message_summary_info` keeps only metadata (length, retracted-part indices). Everything you'd want is gone from the canonical row.
+When a sender retracts a message, the current database row may retain metadata without the original text. SQLite's write-ahead log (WAL) can still contain an earlier page image. Whether that image survives depends on database activity and checkpoint timing. There is no guaranteed recovery window.
 
-But SQLite doesn't overwrite pages in place — it writes new page images to a **write-ahead log** (`chat.db-wal`) and only later checkpoints them into the main file. For a window of seconds-to-hours after the unsend, the **pre-retract page image is still sitting in the WAL**, with the original UTF-8 text inline. This repo's script extracts it.
+## Choose a download
+
+Open [Releases](https://github.com/tyhallcsu/imessage-unsent/releases/latest) and expand **Assets**. These are the packages in v0.6.4. The default branch can include newer changes.
+
+| Goal | Release asset |
+|---|---|
+| Use the menu bar app | `iMessage-Unsent-v0.6.4.zip` |
+| Run the standalone watcher on Apple silicon | `imu-watcher-v0.6.4-arm64.tar.gz` |
+| Inspect the source or work with the scripts | `imessage-unsent-v0.6.4-source.tar.gz` |
+
+Download the matching `.sha256` file beside the archive. For the app, run `shasum -a 256 -c iMessage-Unsent-v0.6.4.zip.sha256` in that folder and check for `OK`. A checksum verifies the file against the published digest. See [code signing](docs/code-signing.md) for signing details.
+
+> **Privacy** — Read-only access to Messages can still produce sensitive local archives. Review [storage and retention](docs/disk-usage.md) before enabling ongoing monitoring. Keep all real message data out of public issues and logs.
 
 | | |
 |---|---|
