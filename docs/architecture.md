@@ -25,7 +25,7 @@ flowchart LR
 
     subgraph Storage["~/Library/Application Support/imessage-unsent/"]
         Archives[("archives/<br/>YYYY-MM-DDTHHMMSSZ-rowid/<br/>├── manifest.json<br/>├── recovery.json<br/>└── chat.db* snapshot")]
-        Sock[("daemon.sock<br/>(control socket: status read-only;<br/>archive delete/compact)")]
+        Sock[("daemon.sock<br/>(control socket: status read-only;<br/>archive delete/compact/rerun)")]
         Cfg[("~/.config/imessage-unsent/<br/>config.toml")]
     end
 
@@ -44,7 +44,7 @@ flowchart LR
     Daemon -->|HMAC-signed POST| Webhook
     Daemon -->|reads| Cfg
 
-    GUI -->|status / recent / delete / compact| Sock
+    GUI -->|status / recent / delete / compact / rerun| Sock
     GUI -->|reads manifest+recovery| Archives
     GUI -->|writes config| Cfg
     GUI -->|read-only lookup| Contacts
@@ -55,7 +55,7 @@ flowchart LR
 
 Key invariants the diagram encodes:
 - **`chat.db` is read-only to every component.** The CLI, daemon, and GUI all open it `read-only` (the daemon never even opens it write-mode at the file-handle level — see [`FSWatcher.swift`](../daemon/Sources/IMUCore/FSWatcher.swift)). This is enforced by [`60-guardrail-no-chatdb-writes.bats`](../tests/bats/60-guardrail-no-chatdb-writes.bats), which sha256s the live database before and after a recovery run.
-- **The control socket never writes to `chat.db`.** [`ControlServer.swift`](../daemon/Sources/IMUCore/ControlServer.swift) allows `ping`, `status`, `recent` (read-only), plus `delete` and `compact` — the latter two mutate only the daemon's own archive directories (delete removes an archive; compact drops the bulky `chat.db` snapshot family from an archive, and refuses one that recovered no text unless the request carries `"force": true`), validated against an anchored archive-id regex so they cannot traverse out. All other ops return `{"ok": false, "error": {"code": "read_only"}}`.
+- **The control socket never writes to `chat.db`.** [`ControlServer.swift`](../daemon/Sources/IMUCore/ControlServer.swift) allows `ping`, `status`, `recent` (read-only), plus `delete`, `compact` and `rerun` — these mutate only the daemon's own archive directories (delete removes an archive; compact drops the bulky `chat.db` snapshot family from an archive, and refuses one that recovered no text unless the request carries `"force": true`; rerun re-runs `recover.sh` against one archive's saved `chat.db` clone, or in `--wal-only` mode against its `chat.db-wal` + `wal-history/` when the clone is gone, and rewrites `recovery.json`/`report.txt`/the manifest in place — never a new archive, never the live `~/Library/Messages`). A per-archive lock (`ArchiveRecoveryLocks`) keeps a rerun and a pipeline retry of the same archive from running together: a second rerun, `delete` or `compact` of a busy archive gets `"code":"busy"`, and the pipeline waits. All are validated against an anchored archive-id regex so they cannot traverse out. All other ops return `{"ok": false, "error": {"code": "read_only"}}`.
 - **The GUI never talks directly to `chat.db`.** It reads archive contents from disk (the daemon already wrote them) and uses the control socket for live state. This keeps the GUI usable without Full Disk Access.
 
 ## 2. Detection data flow (one retraction → one archive)

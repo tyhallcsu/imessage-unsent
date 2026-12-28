@@ -217,6 +217,44 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
     XCTAssertEqual(remaining(), ["2026-05-02T000000Z-2", "2026-05-30T000000Z-3"])
   }
 
+  // MARK: - 5. Archive with a rerun in progress
+
+  /// Merge of #225 with #228: an archive whose recovery lock a control-socket
+  /// `rerun` holds is neither deleted nor slimmed by any cap, while the caps
+  /// still delete and slim the archives that are free.
+  func testBusyArchivesSurviveEveryCapUntouched() throws {
+    let busyDeletable = try makeArchive("2026-05-01T000000Z-1", kind: .terminalFailure, clone: true)
+    let busyRecovered = try makeArchive("2026-05-02T000000Z-2", kind: .recovered, clone: true)
+    let freeRecovered = try makeArchive("2026-05-03T000000Z-3", kind: .recovered, clone: true)
+    try makeArchive("2026-05-04T000000Z-4", kind: .terminalFailure, clone: true)
+    try makeArchive("2026-05-30T000000Z-5", kind: .plain, clone: false)
+    let locks = ArchiveRecoveryLocks()
+    XCTAssertTrue(locks.tryLock(busyDeletable))
+    XCTAssertTrue(locks.tryLock(busyRecovered))
+    defer {
+      locks.unlock(busyDeletable)
+      locks.unlock(busyRecovered)
+    }
+
+    // Age and byte caps: the free failure is deleted and the free recovered
+    // clone slimmed; the busy ones are left exactly as they were.
+    try makePipeline(maxBytes: 1, maxAgeDays: 7, locks: locks).pruneArchives()
+    XCTAssertEqual(remaining(), [
+      "2026-05-01T000000Z-1", "2026-05-02T000000Z-2", "2026-05-03T000000Z-3", "2026-05-30T000000Z-5",
+    ])
+    assertSlimmed(freeRecovered)
+    for dir in [busyDeletable, busyRecovered] {
+      XCTAssertTrue(exists(dir, "chat.db"), "a busy archive is never slimmed: \(dir.lastPathComponent)")
+      XCTAssertTrue(exists(dir, "chat.db-shm"), dir.lastPathComponent)
+    }
+
+    // Count cap: retention 1 removes every free archive but the newest.
+    try makePipeline(retention: 1, locks: locks).pruneArchives()
+    XCTAssertEqual(remaining(), ["2026-05-01T000000Z-1", "2026-05-02T000000Z-2", "2026-05-30T000000Z-5"])
+    XCTAssertTrue(locks.isLocked(busyDeletable))
+    XCTAssertTrue(locks.isLocked(busyRecovered))
+  }
+
   // MARK: - Helpers
 
   private enum Kind {
@@ -292,6 +330,7 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
     retention: Int = 100,
     maxBytes: Int64 = 0,
     maxAgeDays: Int = 0,
+    locks: ArchiveRecoveryLocks = ArchiveRecoveryLocks(),
     fileManager: FileManager = .default,
     log: @escaping (String) -> Void = { _ in },
     retryPending: ((String) -> Bool)? = nil
@@ -309,6 +348,7 @@ final class PruneProtectsRecoveredTextTests: XCTestCase {
       },
       now: { [now] in now },
       freeSpaceProbe: { _ in nil },
+      recoveryLocks: locks,
       fileManager: fileManager,
       log: log,
       retryPending: retryPending

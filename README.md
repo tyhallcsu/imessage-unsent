@@ -518,7 +518,7 @@ Where things live after `make daemon-install`:
 | `~/Library/Application Support/imessage-unsent/bin/imu-watcher`   | Installed daemon binary                  |
 | `~/Library/Application Support/imessage-unsent/scripts/`          | Copy of `scripts/` used by recovery      |
 | `~/Library/Application Support/imessage-unsent/archives/`         | One subdirectory per recovery (mode 0700)|
-| `~/Library/Application Support/imessage-unsent/daemon.sock`       | Control socket (mode 0600; archive delete/compact only)|
+| `~/Library/Application Support/imessage-unsent/daemon.sock`       | Control socket (mode 0600; archive delete/compact/rerun only)|
 | `~/Library/Logs/imessage-unsent/watcher.log`                      | Daemon log — handles redacted, rotated at 4 MB |
 | `~/Library/Logs/imessage-unsent/watcher.err.log`                  | launchd stdout/stderr (crash output only) |
 | `~/.config/imessage-unsent/config.toml`                           | Optional config (defaults are fine; keys in [disk-usage.md](docs/disk-usage.md#configuration-keys)) |
@@ -598,7 +598,7 @@ It prints a `[PASS]`/`[FAIL]`/`[SKIP]` summary table at the end and exits nonzer
 
 ## Daemon control socket
 
-When the watcher daemon is running it serves a Unix-domain socket at `~/Library/Application Support/imessage-unsent/daemon.sock` (mode `0600`, same-user only) with a hard op allowlist: `ping`/`status`/`recent` are read-only; `delete` and `compact` mutate **archive directories only** — no socket op can ever touch the live `chat.db` or daemon config (see SECURITY.md). The menu-bar app uses it to render status and the recovery history; you can also probe it directly:
+When the watcher daemon is running it serves a Unix-domain socket at `~/Library/Application Support/imessage-unsent/daemon.sock` (mode `0600`, same-user only) with a hard op allowlist: `ping`/`status`/`recent` are read-only; `delete`, `compact` and `rerun` mutate **archive directories only** — no socket op can ever touch the live `chat.db` or daemon config (see SECURITY.md). The menu-bar app uses it to render status and the recovery history; you can also probe it directly:
 
 ```bash
 # liveness check
@@ -622,13 +622,20 @@ echo '{"op":"recent","limit":3}' | nc -U ~/Library/Application\ Support/imessage
 echo '{"op":"compact","id":"2026-04-30T120000Z-101"}' | nc -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
 # bytes_reclaimed is logical size; real freed space is smaller (APFS clones share blocks) — measure with df
 # {"bytes_reclaimed":1153433600,"compacted":"2026-04-30T120000Z-101","ok":true,"removed_files":[...]}
+
+# re-run recovery on an archive that recovered nothing (blocks up to ~2 min; nc needs -w)
+echo '{"op":"rerun","id":"2026-04-30T120000Z-101"}' | nc -w 150 -U ~/Library/Application\ Support/imessage-unsent/daemon.sock
+# {"exit_code":0,"failure_category":null,"ok":true,"recovered":true,"rerun":"2026-04-30T120000Z-101",
+#  "text":"the recovered message text"}
 ```
+
+**Re-running recovery on an old archive.** A newer `recover.sh` can sometimes recover what an older one missed (for example, long messages whose text spills onto SQLite overflow pages). Open the failed row in History and click **Re-run recovery**, or send the `rerun` op above. It runs the installed `recover.sh` against that archive's own files only: its `chat.db` clone if one is left, otherwise (slimmed or low-disk archives) `chat.db-wal` + `wal-history/` in `--wal-only` mode. It never reads `~/Library/Messages` and never creates a new archive. On success `recovery.json`, `report.txt` and the manifest are rewritten and History shows the text; otherwise the failure category is updated. The previous `recovery.json` is kept as `recovery.previous.json`. It refuses an archive that already holds text (`already_recovered`), a compacted one with nothing left to scan (`no_evidence`), and one another recovery is already running on (`busy`; `delete` and `compact` answer `busy` for it too). Only text that decodes counts as recovered.
 
 `compact` refuses an archive that recovered no text (`"code":"no_recovered_text"`) — its snapshot is the only evidence left. Add `"force":true` (a JSON boolean; anything else is `bad_request`) to reclaim it anyway; the History window's **Compact all** only does this after a second, explicit confirmation. `recent` entries carry the message `guid` (retries of one unsend share it, and the History window shows them as one row) and the `failure_category` for archives that recovered nothing.
 
 Wire format: newline-delimited JSON, one request → one response → server closes the connection. Legacy plaintext `ping` is still accepted for one release.
 
-The dispatcher is a hard allowlist of `ping`, `status`, `recent`, `delete`, and `compact`. The two read-only ops (`ping`/`status`/`recent`) surface daemon state; `delete` removes a single recovery archive directory and `compact` drops the bulky `chat.db` family from one archive while keeping the recovered text + manifest. **Both `delete` and `compact` mutate files under `~/Library/Application Support/imessage-unsent/archives/` — they never touch the live `chat.db`.** The archive `id` is validated against an anchored regex (`^\d{4}-\d{2}-\d{2}T\d{6}Z-\d+$`) so it cannot traverse out of the archives directory. Any op outside the allowlist returns:
+The dispatcher is a hard allowlist of `ping`, `status`, `recent`, `delete`, `compact` and `rerun`. The two read-only ops (`ping`/`status`/`recent`) surface daemon state; `delete` removes a single recovery archive directory and `compact` drops the bulky `chat.db` family from one archive while keeping the recovered text + manifest; `rerun` re-runs `recover.sh` against one archive's saved files and rewrites its reports. **`delete`, `compact` and `rerun` mutate files only under `~/Library/Application Support/imessage-unsent/archives/` — they never touch the live `chat.db`.** The archive `id` is validated against an anchored regex (`^\d{4}-\d{2}-\d{2}T\d{6}Z-\d+$`) so it cannot traverse out of the archives directory. Any op outside the allowlist returns:
 
 ```json
 {"ok":false,"error":{"code":"read_only","message":"op X is not permitted: ..."}}

@@ -135,14 +135,20 @@ public struct RetractionEventProcessor {
     guard autoCompactRecovered else {
       return
     }
-    do {
-      let result = try compactRecovered(archiveDir)
-      log(
-        "compacted archive dir=\(archiveDir.lastPathComponent) "
-          + "bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)"
-      )
-    } catch {
-      log("compact skipped dir=\(archiveDir.lastPathComponent) error=\(error.localizedDescription)")
+    // Held for the whole compact, so a control-socket rerun cannot start on it.
+    let ran: Void? = archivePipeline.recoveryLocks.withLockIfFree(archiveDir) {
+      do {
+        let result = try compactRecovered(archiveDir)
+        log(
+          "compacted archive dir=\(archiveDir.lastPathComponent) "
+            + "bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)"
+        )
+      } catch {
+        log("compact skipped dir=\(archiveDir.lastPathComponent) error=\(error.localizedDescription)")
+      }
+    }
+    if ran == nil {
+      log("compact skipped dir=\(archiveDir.lastPathComponent) reason=rerun_in_progress")
     }
   }
 
@@ -161,16 +167,25 @@ public struct RetractionEventProcessor {
     guard !keepFailedSnapshots else {
       return false
     }
-    do {
-      let result = try ArchiveCompactor.slim(archiveDir: archiveDir)
-      log(
-        "slimmed archive dir=\(archiveDir.lastPathComponent) "
-          + "bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)"
-      )
-      return true
-    } catch {
-      log("slim skipped dir=\(archiveDir.lastPathComponent) error=\(error.localizedDescription)")
+    // Held for the whole slim: a control-socket rerun reads this archive's
+    // chat.db, so neither may start while the other runs.
+    let slimmed: Bool? = archivePipeline.recoveryLocks.withLockIfFree(archiveDir) {
+      do {
+        let result = try ArchiveCompactor.slim(archiveDir: archiveDir)
+        log(
+          "slimmed archive dir=\(archiveDir.lastPathComponent) "
+            + "bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)"
+        )
+        return true
+      } catch {
+        log("slim skipped dir=\(archiveDir.lastPathComponent) error=\(error.localizedDescription)")
+        return false
+      }
+    }
+    guard let slimmed else {
+      log("slim skipped dir=\(archiveDir.lastPathComponent) reason=rerun_in_progress")
       return false
     }
+    return slimmed
   }
 }

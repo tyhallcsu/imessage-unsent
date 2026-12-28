@@ -35,6 +35,9 @@ public final class ControlServer {
   /// Optional so tests and any caller without Full Disk Access simply get no
   /// names rather than a failure (#179).
   private let addressBook: AddressBookDirectory?
+  /// Runs the `rerun` op. `nil` (tests that don't need it) answers
+  /// `unavailable` rather than failing.
+  private let archivePipeline: ArchivePipeline?
   private let version: String
   private let dataDir: URL
   private let notificationsShow: Bool
@@ -44,6 +47,11 @@ public final class ControlServer {
   private let acceptQueue = DispatchQueue(label: "com.imu.control.accept")
   private let clientQueue = DispatchQueue(label: "com.imu.control.client", attributes: .concurrent)
   private let clientSemaphore = DispatchSemaphore(value: 4)
+  /// Reruns hold a client for a whole recover.sh run, so they give their
+  /// `clientSemaphore` slot back and count against this pool instead: ping and
+  /// status must always find a free slot. Over the cap, a rerun gets `busy`.
+  private let rerunSemaphore = DispatchSemaphore(value: ControlServer.maxConcurrentReruns)
+  static let maxConcurrentReruns = 4
 
   private var acceptSource: DispatchSourceRead?
   // Signaled by the accept source's cancel handler once the listen fd has been
@@ -64,6 +72,7 @@ public final class ControlServer {
     dataDir: URL,
     notificationsShow: Bool,
     addressBook: AddressBookDirectory? = nil,
+    archivePipeline: ArchivePipeline? = nil,
     logger: ((String) -> Void)? = nil
   ) {
     self.socketPath = socketPath
@@ -73,6 +82,7 @@ public final class ControlServer {
     self.dataDir = dataDir
     self.notificationsShow = notificationsShow
     self.addressBook = addressBook
+    self.archivePipeline = archivePipeline
     self.logger = logger
   }
 
@@ -231,17 +241,18 @@ public final class ControlServer {
         Darwin.close(clientFD)
         continue
       }
+      let slot = ClientSlot(clientSemaphore)
       clientQueue.async { [weak self] in
         defer {
           Darwin.close(clientFD)
-          self?.clientSemaphore.signal()
+          slot.release()
         }
-        self?.handleClient(fd: clientFD)
+        self?.handleClient(fd: clientFD, slot: slot)
       }
     }
   }
 
-  private func handleClient(fd: Int32) {
+  private func handleClient(fd: Int32, slot: ClientSlot) {
     Self.setReadWriteTimeout(fd: fd, seconds: 2)
 
     guard let line = Self.readLine(fd: fd, maxBytes: 4096) else {
@@ -249,8 +260,50 @@ public final class ControlServer {
       return
     }
 
+    // A long-running op leaves the shared client pool before it runs.
+    if Self.requestOp(line: line) == "rerun" {
+      slot.release()
+      guard rerunSemaphore.wait(timeout: .now()) == .success else {
+        writeResponse(fd: fd, data: makeError(code: "busy", message: "too many reruns are running"))
+        return
+      }
+      defer { rerunSemaphore.signal() }
+      writeResponse(fd: fd, data: dispatch(line: line))
+      return
+    }
+
     let response = dispatch(line: line)
     writeResponse(fd: fd, data: response)
+  }
+
+  private static func requestOp(line: Data) -> String? {
+    guard line.first == 0x7B /* '{' */,
+          let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+      return nil
+    }
+    return object["op"] as? String
+  }
+
+  /// One `clientSemaphore` slot; `release()` signals it at most once, so a
+  /// handler can hand it back early and the accept path's cleanup stays safe.
+  private final class ClientSlot {
+    private let semaphore: DispatchSemaphore
+    private let lock = NSLock()
+    private var released = false
+
+    init(_ semaphore: DispatchSemaphore) {
+      self.semaphore = semaphore
+    }
+
+    func release() {
+      lock.lock()
+      let first = !released
+      released = true
+      lock.unlock()
+      if first {
+        semaphore.signal()
+      }
+    }
   }
 
   private func dispatch(line: Data) -> Data {
@@ -298,10 +351,12 @@ public final class ControlServer {
         return makeError(code: "bad_request", message: "force must be a boolean")
       }
       return makeCompact(id: object["id"] as? String, force: force)
+    case "rerun":
+      return makeRerun(id: object["id"] as? String)
     default:
       return makeError(
         code: "read_only",
-        message: "op \(op) is not permitted: control server only allows ping/status/recent/delete/compact"
+        message: "op \(op) is not permitted: control server only allows ping/status/recent/delete/compact/rerun"
       )
     }
   }
@@ -356,9 +411,12 @@ public final class ControlServer {
     return encodeJSON(["ok": true, "recoveries": recoveries])
   }
 
-  private func makeDelete(id: String?) -> Data {
+  /// The archive directory for a client-supplied id, or the error response.
+  /// The id must match the archive-name pattern, so it can never name a path
+  /// outside `archivesDir`.
+  private func archiveTarget(id: String?) -> Result<(id: String, url: URL), RequestError> {
     guard let id, !id.isEmpty else {
-      return makeError(code: "bad_request", message: "missing or empty id")
+      return .failure(RequestError(code: "bad_request", message: "missing or empty id"))
     }
     let nsId = id as NSString
     let isWellFormed = ArchiveHistoryReader.archiveDirectoryNamePattern.firstMatch(
@@ -366,38 +424,74 @@ public final class ControlServer {
       range: NSRange(location: 0, length: nsId.length)
     ) != nil
     guard isWellFormed else {
-      return makeError(code: "bad_request", message: "invalid archive id")
+      return .failure(RequestError(code: "bad_request", message: "invalid archive id"))
     }
-    let target = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else {
-      return makeError(code: "not_found", message: "archive not found")
+    let url = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
+    // A rerun is writing into this archive; deleting or compacting it now would
+    // pull its files out from under recover.sh.
+    if ArchiveRecoveryLocks.shared.isLocked(url) || archivePipeline?.recoveryLocks.isLocked(url) == true {
+      return .failure(RequestError(code: "busy", message: "a recovery is running for this archive"))
     }
-    do {
-      try FileManager.default.removeItem(at: target)
-    } catch {
-      return makeError(code: "internal_error", message: "delete failed: \(error.localizedDescription)")
+    return .success((id, url))
+  }
+
+  private struct RequestError: Error {
+    let code: String
+    let message: String
+  }
+
+  private func makeDelete(id rawId: String?) -> Data {
+    let id: String
+    let target: URL
+    switch archiveTarget(id: rawId) {
+    case let .failure(error):
+      return makeError(code: error.code, message: error.message)
+    case let .success(resolved):
+      (id, target) = resolved
     }
-    return encodeJSON(["ok": true, "deleted": id])
+    // Held for the whole delete, so a rerun cannot start on a half-removed dir.
+    return withArchiveLock(target) {
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else {
+        return makeError(code: "not_found", message: "archive not found")
+      }
+      do {
+        try FileManager.default.removeItem(at: target)
+      } catch {
+        return makeError(code: "internal_error", message: "delete failed: \(error.localizedDescription)")
+      }
+      return encodeJSON(["ok": true, "deleted": id])
+    }
+  }
+
+  /// Runs `body` holding the archive's recovery lock (the one `rerun` takes),
+  /// or answers `busy` if a recovery holds it. `archiveTarget` only checks the
+  /// lock; a mutating op must hold it until it is done.
+  private func withArchiveLock(_ target: URL, _ body: () -> Data) -> Data {
+    let locks = archivePipeline?.recoveryLocks ?? ArchiveRecoveryLocks.shared
+    return locks.withLockIfFree(target, body)
+      ?? makeError(code: "busy", message: "a recovery is running for this archive")
   }
 
   /// `force` reaches `ArchiveCompactor.compact(archiveDir:force:)` unchanged:
   /// false keeps the #172 refusal for archives without recovered text; true is
   /// the GUI's explicitly confirmed "reclaim space from an archive that
   /// recovered nothing".
-  private func makeCompact(id: String?, force: Bool) -> Data {
-    guard let id, !id.isEmpty else {
-      return makeError(code: "bad_request", message: "missing or empty id")
+  private func makeCompact(id rawId: String?, force: Bool) -> Data {
+    let id: String
+    let target: URL
+    switch archiveTarget(id: rawId) {
+    case let .failure(error):
+      return makeError(code: error.code, message: error.message)
+    case let .success(resolved):
+      (id, target) = resolved
     }
-    let nsId = id as NSString
-    let isWellFormed = ArchiveHistoryReader.archiveDirectoryNamePattern.firstMatch(
-      in: id,
-      range: NSRange(location: 0, length: nsId.length)
-    ) != nil
-    guard isWellFormed else {
-      return makeError(code: "bad_request", message: "invalid archive id")
-    }
-    let target = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
+    // Held for the whole compact: a rerun that started mid-way would run
+    // recover.sh on a directory being emptied and overwrite its manifest write.
+    return withArchiveLock(target) { compactLocked(id: id, target: target, force: force) }
+  }
+
+  private func compactLocked(id: String, target: URL, force: Bool) -> Data {
     do {
       let result = try ArchiveCompactor.compact(archiveDir: target, force: force)
       logger?("compact ok id=\(id) force=\(force) bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)")
@@ -421,6 +515,60 @@ public final class ControlServer {
       return makeError(code: code, message: error.localizedDescription)
     } catch {
       return makeError(code: "internal_error", message: "compact failed: \(error.localizedDescription)")
+    }
+  }
+
+  /// Re-runs recover.sh on an existing archive's own files (no live
+  /// ~/Library/Messages access, no new archive). Blocks this client's handler
+  /// for up to the pipeline's recovery timeout; clients must wait that long.
+  /// The handler has already left the shared client pool (`handleClient`), so
+  /// this wait never starves ping/status. A second rerun of the same archive
+  /// while one runs gets `busy`.
+  private func makeRerun(id rawId: String?) -> Data {
+    guard let archivePipeline else {
+      return makeError(code: "unavailable", message: "rerun is not available in this daemon")
+    }
+    let id: String
+    let target: URL
+    switch archiveTarget(id: rawId) {
+    case let .failure(error):
+      return makeError(code: error.code, message: error.message)
+    case let .success(resolved):
+      (id, target) = resolved
+    }
+    do {
+      let complete = try archivePipeline.rerun(archiveDir: target)
+      // Same reader the `recent` op uses, so the response and the next History
+      // refresh agree; it only reports text that decodes (#172).
+      let recoveryURL = target.appendingPathComponent("recovery.json", isDirectory: false)
+      let text = (try? Data(contentsOf: recoveryURL)).flatMap(RecoveredText.decode(fromRecoveryJSON:))
+      let recovered = text != nil
+      logger?(
+        "rerun ok id=\(id) recovered=\(recovered) exit=\(complete.exitCode.map(String.init) ?? "none") "
+          + "category=\(complete.failureCategory?.rawValue ?? "none")"
+      )
+      return encodeJSON([
+        "ok": true,
+        "rerun": id,
+        "recovered": recovered,
+        "text": text as Any? ?? NSNull(),
+        "failure_category": (recovered ? nil : complete.failureCategory?.rawValue) as Any? ?? NSNull(),
+        "exit_code": complete.exitCode as Any? ?? NSNull()
+      ])
+    } catch let error as ArchiveRerunError {
+      let code: String
+      switch error {
+      case .archiveNotFound: code = "not_found"
+      case .manifestUnreadable: code = "bad_request"
+      case .alreadyRecovered: code = "already_recovered"
+      case .noEvidence: code = "no_evidence"
+      case .busy: code = "busy"
+      case .writeFailed: code = "internal_error"
+      }
+      logger?("rerun refused id=\(id) code=\(code)")
+      return makeError(code: code, message: error.localizedDescription)
+    } catch {
+      return makeError(code: "internal_error", message: "rerun failed: \(error.localizedDescription)")
     }
   }
 

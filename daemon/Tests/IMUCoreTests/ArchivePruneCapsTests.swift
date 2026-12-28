@@ -145,13 +145,53 @@ final class ArchivePruneCapsTests: XCTestCase {
     XCTAssertEqual(allocated % 512, 0, "allocated size is a whole number of blocks")
   }
 
+  /// Every cap removes an archive while holding its recovery lock, so a rerun
+  /// cannot start on it mid-removal, and leaves one a rerun already holds.
+  func testEveryCapRemovesArchivesUnderTheirRecoveryLock() throws {
+    let cases: [(label: String, retention: Int, maxBytes: Int64, maxAgeDays: Int)] = [
+      ("count", 1, 0, 0),
+      ("age", 100, 0, 30),
+      ("bytes", 100, 150, 0),
+    ]
+    for testCase in cases {
+      try? FileManager.default.removeItem(at: archivesDir)
+      try FileManager.default.createDirectory(at: archivesDir, withIntermediateDirectories: true)
+      // 40, 39 and 1 days before `now`; the middle one is held by a "rerun".
+      let names = ["2026-04-21T000000Z-1", "2026-04-22T000000Z-2", "2026-05-30T000000Z-3"]
+      try names.forEach(makeArchive)
+      let locks = ArchiveRecoveryLocks()
+      let recorder = LockRecordingFileManager()
+      let pipeline = makePipeline(
+        retention: testCase.retention,
+        maxBytes: testCase.maxBytes,
+        maxAgeDays: testCase.maxAgeDays,
+        sizes: Dictionary(uniqueKeysWithValues: names.map { ($0, ArchivePipeline.fullCloneMinBytes) }),
+        locks: locks,
+        fileManager: recorder
+      )
+      recorder.isLocked = { locks.isLocked($0) }
+      let held = archivesDir.appendingPathComponent(names[1], isDirectory: true)
+      XCTAssertTrue(locks.tryLock(held))
+
+      try pipeline.pruneArchives()
+
+      XCTAssertEqual(recorder.removals.map(\.name), [names[0]], testCase.label)
+      XCTAssertEqual(recorder.removals.map(\.locked), [true], "\(testCase.label): removed without the lock")
+      XCTAssertEqual(remaining(), [names[1], names[2]], testCase.label)
+      XCTAssertFalse(locks.isLocked(archivesDir.appendingPathComponent(names[0])), testCase.label)
+      locks.unlock(held)
+    }
+  }
+
   // MARK: - Helpers
 
   private func makePipeline(
     retention: Int = 100,
     maxBytes: Int64 = 0,
     maxAgeDays: Int = 0,
-    sizes: [String: Int64] = [:]
+    sizes: [String: Int64] = [:],
+    locks: ArchiveRecoveryLocks = ArchiveRecoveryLocks(),
+    fileManager: FileManager = .default
   ) -> ArchivePipeline {
     ArchivePipeline(
       liveMessagesDir: root.appendingPathComponent("Messages", isDirectory: true),
@@ -162,7 +202,9 @@ final class ArchivePruneCapsTests: XCTestCase {
       maxArchiveAgeDays: maxAgeDays,
       allocatedSizeProbe: { sizes[$0.lastPathComponent] ?? 0 },
       now: { [now] in now },
-      freeSpaceProbe: { _ in nil }
+      freeSpaceProbe: { _ in nil },
+      recoveryLocks: locks,
+      fileManager: fileManager
     )
   }
 
@@ -177,5 +219,16 @@ final class ArchivePruneCapsTests: XCTestCase {
     ((try? FileManager.default.contentsOfDirectory(atPath: archivesDir.path)) ?? [])
       .filter { !$0.hasPrefix(".") }
       .sorted()
+  }
+}
+
+/// Records, for each archive removed, whether its recovery lock was held.
+private final class LockRecordingFileManager: FileManager {
+  var isLocked: (URL) -> Bool = { _ in false }
+  private(set) var removals: [(name: String, locked: Bool)] = []
+
+  override func removeItem(at url: URL) throws {
+    removals.append((url.lastPathComponent, isLocked(url)))
+    try super.removeItem(at: url)
   }
 }

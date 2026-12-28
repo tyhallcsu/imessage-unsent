@@ -39,6 +39,35 @@ public struct RecoveryComplete: Equatable {
   }
 }
 
+public enum ArchiveRerunError: Error, LocalizedError, Equatable {
+  case archiveNotFound(String)
+  case manifestUnreadable(String)
+  /// recovery.json already holds decodable text; a rerun could only lose it.
+  case alreadyRecovered(String)
+  /// Compacted: no chat.db, chat.db-wal or wal-history left to scan.
+  case noEvidence(String)
+  /// Another recover.sh run (pipeline retry or rerun) holds this archive.
+  case busy(String)
+  case writeFailed(String)
+
+  public var errorDescription: String? {
+    switch self {
+    case let .archiveNotFound(name):
+      return "archive \(name) not found"
+    case let .manifestUnreadable(name):
+      return "archive \(name) has no readable manifest.json"
+    case let .alreadyRecovered(name):
+      return "archive \(name) already holds recovered text"
+    case let .noEvidence(name):
+      return "archive \(name) has no chat.db, chat.db-wal or wal-history left to scan"
+    case let .busy(name):
+      return "a recovery is already running for archive \(name)"
+    case let .writeFailed(reason):
+      return "rerun could not update manifest.json: \(reason)"
+    }
+  }
+}
+
 public struct ArchivePipeline {
   public let liveMessagesDir: URL
   public let archivesDir: URL
@@ -78,6 +107,10 @@ public struct ArchivePipeline {
   /// unknown answer never skips the snapshot). Injectable for tests.
   public let freeSpaceProbe: (URL) -> Int64?
 
+  /// Serialises recover.sh runs per archive between this pipeline and the
+  /// control socket's `rerun` op. Shared process-wide by default.
+  public let recoveryLocks: ArchiveRecoveryLocks
+
   /// Pruning diagnostics (best-effort removal failures). Never given handles or
   /// message text, only archive directory names and error codes.
   public let log: (String) -> Void
@@ -106,6 +139,7 @@ public struct ArchivePipeline {
     walSnapshotter: WALSnapshotter? = nil,
     minFreeDiskBytes: Int64 = ArchivePipeline.defaultMinFreeDiskBytes,
     freeSpaceProbe: @escaping (URL) -> Int64? = ArchivePipeline.volumeAvailableCapacity,
+    recoveryLocks: ArchiveRecoveryLocks = .shared,
     fileManager: FileManager = .default,
     log: @escaping (String) -> Void = { _ in },
     retryPending: ((String) -> Bool)? = nil
@@ -124,6 +158,7 @@ public struct ArchivePipeline {
     self.walSnapshotter = walSnapshotter
     self.minFreeDiskBytes = minFreeDiskBytes
     self.freeSpaceProbe = freeSpaceProbe
+    self.recoveryLocks = recoveryLocks
     self.fileManager = fileManager
     self.log = log
     self.retryPending = retryPending
@@ -140,9 +175,21 @@ public struct ArchivePipeline {
     // A retry for the same guid reuses the first attempt's directory. Each
     // attempt used to mint a new timestamped dir with its own full chat.db
     // clone: two unsends with a checkpointed WAL left six 1.1 GB archives.
-    let existing = existingArchive(forGUID: event.guid)
-    let archiveDir = existing?.dir ?? archivesDir
+    let candidate = existingArchive(forGUID: event.guid)?.dir ?? archivesDir
       .appendingPathComponent(Self.archiveDirectoryName(date: detectedAt, rowid: event.rowid), isDirectory: true)
+    // A control-socket `rerun` may be working on the archive this retry would
+    // reuse. Wait for it rather than interleave two recover.sh runs in one dir.
+    recoveryLocks.lock(candidate)
+    defer { recoveryLocks.unlock(candidate) }
+    // That rerun may have recovered the text while we waited. A recovered
+    // archive is never re-archived into: report it as it stands.
+    if let recoveredDir = recoveredArchive(forGUID: event.guid),
+       recoveredDir.standardizedFileURL == candidate.standardizedFileURL {
+      return RecoveryComplete(archiveDir: recoveredDir, recovered: true, exitCode: 0)
+    }
+    let existing = existingArchive(forGUID: event.guid)
+      .flatMap { $0.dir.standardizedFileURL == candidate.standardizedFileURL ? $0 : nil }
+    let archiveDir = candidate
     try ensurePrivateDirectory(archiveDir)
     if existing != nil {
       try preservePriorWALCopy(in: archiveDir)
@@ -175,7 +222,11 @@ public struct ArchivePipeline {
     // recovery attempt, which is the path that worked even while this was broken.
     copyWALHistory(into: archiveDir)
 
-    let recovery = runRecovery(event: event, archiveDir: archiveDir, walOnly: lowDisk)
+    let recovery = runRecovery(
+      target: RecoveryTarget(event: event),
+      archiveDir: archiveDir,
+      walOnly: lowDisk
+    )
     manifest.recovery = recovery.manifest
     try writeManifest(manifest, to: archiveDir)
     // Best effort: recovery has run and its result is on disk, so a pruning
@@ -185,6 +236,96 @@ public struct ArchivePipeline {
       try pruneArchives(protecting: archiveDir)
     } catch {
       log("prune failed error=\(Self.describe(error))")
+    }
+
+    return RecoveryComplete(
+      archiveDir: archiveDir,
+      recovered: recovery.manifest.recovered,
+      exitCode: recovery.manifest.exitCode,
+      failureCategory: recovery.manifest.failureCategory
+    )
+  }
+
+  /// Re-run recover.sh against an EXISTING archive's own files, so an archive
+  /// that failed under an older extractor can benefit from a newer one.
+  ///
+  /// Reads only what the archive already holds: its `chat.db` clone when one is
+  /// left, else (slimmed or low-disk archives) `chat.db-wal` + `wal-history/` in
+  /// `--wal-only` mode. Without `--wal-only`, recover.sh would find no chat.db in
+  /// the work dir and snapshot the live `~/Library/Messages` database instead,
+  /// so that flag is not optional here. Never mints a new archive directory and
+  /// never touches the live Messages directory.
+  ///
+  /// On return recovery.json, report.txt, recovery.stderr.txt and the manifest's
+  /// `recovery` block describe this run; the previous recovery.json is kept as
+  /// `recovery.previous.json`. Refuses an archive that already holds decodable
+  /// text (#172: only decodable text counts), one with no evidence left, and one
+  /// another recovery is running against.
+  public func rerun(archiveDir: URL) throws -> RecoveryComplete {
+    let name = archiveDir.lastPathComponent
+    var isDir: ObjCBool = false
+    guard fileManager.fileExists(atPath: archiveDir.path, isDirectory: &isDir), isDir.boolValue else {
+      throw ArchiveRerunError.archiveNotFound(name)
+    }
+    guard recoveryLocks.tryLock(archiveDir) else {
+      throw ArchiveRerunError.busy(name)
+    }
+    defer { recoveryLocks.unlock(archiveDir) }
+
+    let manifestURL = archiveDir.appendingPathComponent("manifest.json", isDirectory: false)
+    guard
+      let manifestData = try? Data(contentsOf: manifestURL),
+      var manifest = try? JSONDecoder().decode(ArchiveManifest.self, from: manifestData)
+    else {
+      throw ArchiveRerunError.manifestUnreadable(name)
+    }
+
+    // The manifest's `recovered` flag alone is not trusted: older daemons set it
+    // for undecodable Base64 (#172). Only text that decodes blocks a rerun.
+    let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
+    let previousRecovery = try? Data(contentsOf: recoveryURL)
+    if let previousRecovery, RecoveredText.isPresent(inRecoveryJSON: previousRecovery) {
+      throw ArchiveRerunError.alreadyRecovered(name)
+    }
+
+    let hasChatDB = fileManager.fileExists(
+      atPath: archiveDir.appendingPathComponent("chat.db", isDirectory: false).path
+    )
+    let hasWAL = (fileSize(archiveDir.appendingPathComponent("chat.db-wal", isDirectory: false)) ?? 0) > 0
+    let historyDir = archiveDir.appendingPathComponent("wal-history", isDirectory: true)
+    let hasHistory = !((try? fileManager.contentsOfDirectory(atPath: historyDir.path)) ?? [])
+      .filter { !$0.hasPrefix(".") }
+      .isEmpty
+    guard hasChatDB || hasWAL || hasHistory else {
+      throw ArchiveRerunError.noEvidence(name)
+    }
+
+    if let previousRecovery {
+      let previousURL = archiveDir.appendingPathComponent("recovery.previous.json", isDirectory: false)
+      try? previousRecovery.write(to: previousURL, options: .atomic)
+    }
+
+    // Keep an earlier `predates_monitoring` diagnosis: a rerun cannot learn more
+    // about when monitoring started than the original run knew (#160).
+    let previousRaw = previousRecovery.flatMap(recoveryJSONRawFailureCategory)
+    let precedesMonitoring = manifest.recovery?.failureCategory == .predatesMonitoring
+      || previousRaw == RecoveryFailureCategory.predatesMonitoring.rawValue
+
+    let recovery = runRecovery(
+      target: RecoveryTarget(
+        handle: manifest.handle,
+        rowid: manifest.rowid,
+        guid: manifest.guid,
+        precedesMonitoring: precedesMonitoring
+      ),
+      archiveDir: archiveDir,
+      walOnly: !hasChatDB
+    )
+    manifest.recovery = recovery.manifest
+    do {
+      try writeManifest(manifest, to: archiveDir)
+    } catch {
+      throw ArchiveRerunError.writeFailed(error.localizedDescription)
     }
 
     return RecoveryComplete(
@@ -362,20 +503,29 @@ public struct ArchivePipeline {
     .sorted { $0.lastPathComponent > $1.lastPathComponent }
 
     let protectingName = protecting?.lastPathComponent
+    // An archive a control-socket `rerun` is working on is never pruned out
+    // from under the recover.sh run writing into it.
+    func isBusy(_ url: URL) -> Bool {
+      url.lastPathComponent != protectingName && recoveryLocks.isLocked(url)
+    }
     if retentionLimit >= 0 {
       // `protecting` survives the count cap too: the caller still returns and
       // may compact it.
-      for url in archiveURLs.dropFirst(retentionLimit) where url.lastPathComponent != protectingName {
-        removeArchive(url)
+      // A busy archive stays listed so the later caps still treat it as
+      // protected.
+      var removedNames = Set<String>()
+      for url in archiveURLs.dropFirst(retentionLimit)
+      where url.lastPathComponent != protectingName && !isBusy(url) {
+        if removeArchive(url) {
+          removedNames.insert(url.lastPathComponent)
+        }
       }
-      archiveURLs = archiveURLs.enumerated()
-        .filter { $0.offset < retentionLimit || $0.element.lastPathComponent == protectingName }
-        .map(\.element)
+      archiveURLs = archiveURLs.filter { !removedNames.contains($0.lastPathComponent) }
     }
 
     let protectedNames = Set([archiveURLs.first?.lastPathComponent, protectingName].compactMap { $0 })
     func isProtected(_ url: URL) -> Bool {
-      protectedNames.contains(url.lastPathComponent)
+      protectedNames.contains(url.lastPathComponent) || isBusy(url)
     }
 
     if maxArchiveAgeDays > 0 {
@@ -486,20 +636,24 @@ public struct ArchivePipeline {
   }
 
   /// Drop `chat.db` / `chat.db-shm`, keeping the WAL copies and reports.
+  /// Holds the archive's recovery lock; skipped when a rerun holds it.
   private func slimForPruning(_ url: URL) {
     do {
-      try ArchiveCompactor.slim(archiveDir: url, forPruning: true, fileManager: fileManager, now: now())
+      try recoveryLocks.withLockIfFree(url) {
+        try ArchiveCompactor.slim(archiveDir: url, forPruning: true, fileManager: fileManager, now: now())
+      }
     } catch {
       log("prune slim failed dir=\(url.lastPathComponent) error=\(Self.describe(error))")
     }
   }
 
-  /// Delete one archive; logs and returns false when that fails.
+  /// Delete one archive holding its recovery lock, so a rerun cannot start on
+  /// it mid-removal. Returns false (nothing removed) when a rerun already holds
+  /// it, and logs and returns false when the removal fails.
   @discardableResult
   private func removeArchive(_ url: URL) -> Bool {
     do {
-      try fileManager.removeItem(at: url)
-      return true
+      return try recoveryLocks.withLockIfFree(url) { try fileManager.removeItem(at: url) } != nil
     } catch {
       log("prune remove failed dir=\(url.lastPathComponent) error=\(Self.describe(error))")
       return false
@@ -620,7 +774,7 @@ public struct ArchivePipeline {
     return files
   }
 
-  private func runRecovery(event: RetractionDetected, archiveDir: URL, walOnly: Bool) -> RecoveryRun {
+  private func runRecovery(target event: RecoveryTarget, archiveDir: URL, walOnly: Bool) -> RecoveryRun {
     let startedAt = Date()
     let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
     let stderrURL = archiveDir.appendingPathComponent("recovery.stderr.txt", isDirectory: false)
@@ -795,6 +949,31 @@ public struct ArchivePipeline {
 
 private struct RecoveryRun {
   let manifest: ArchiveRecovery
+}
+
+/// What `runRecovery` needs to know about the message: a live event, or an
+/// existing archive's manifest on a `rerun`.
+private struct RecoveryTarget {
+  let handle: String
+  let rowid: Int64
+  let guid: String
+  let precedesMonitoring: Bool
+
+  init(handle: String, rowid: Int64, guid: String, precedesMonitoring: Bool) {
+    self.handle = handle
+    self.rowid = rowid
+    self.guid = guid
+    self.precedesMonitoring = precedesMonitoring
+  }
+
+  init(event: RetractionDetected) {
+    self.init(
+      handle: event.handle,
+      rowid: event.rowid,
+      guid: event.guid,
+      precedesMonitoring: event.precedesMonitoring
+    )
+  }
 }
 
 public struct ArchiveManifest: Codable, Equatable {

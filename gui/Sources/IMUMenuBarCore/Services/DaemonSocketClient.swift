@@ -12,11 +12,48 @@ public protocol DaemonControlClienting: DaemonPinging {
   /// `force: true` also reclaims archives that recovered no text — the daemon
   /// refuses those otherwise (#172). Only send it after explicit user consent.
   func compact(id: String, force: Bool) -> CompactResult
+  /// Re-run recover.sh on an existing archive's own files. Blocks for as long
+  /// as the run takes (up to the daemon's recovery timeout); call it off the
+  /// main thread.
+  func rerun(id: String) -> RerunResult
 }
 
 public extension DaemonControlClienting {
   func compact(id: String) -> CompactResult {
     compact(id: id, force: false)
+  }
+
+  func rerun(id _: String) -> RerunResult {
+    RerunResult(ok: false, errorCode: "unsupported", errorMessage: "re-run is not supported")
+  }
+}
+
+/// Outcome of the daemon's `rerun` op. `ok` means recover.sh ran; whether it
+/// found anything is `recovered`. `text` is only ever text the daemon could
+/// decode (#172).
+public struct RerunResult: Equatable {
+  public let ok: Bool
+  public let recovered: Bool
+  public let text: String?
+  public let failureCategory: RecoveryFailureCategory?
+  /// Daemon error code (`busy`, `not_found`, `no_evidence`, ...) when `ok` is false.
+  public let errorCode: String?
+  public let errorMessage: String?
+
+  public init(
+    ok: Bool,
+    recovered: Bool = false,
+    text: String? = nil,
+    failureCategory: RecoveryFailureCategory? = nil,
+    errorCode: String? = nil,
+    errorMessage: String? = nil
+  ) {
+    self.ok = ok
+    self.recovered = recovered
+    self.text = text
+    self.failureCategory = failureCategory
+    self.errorCode = errorCode
+    self.errorMessage = errorMessage
   }
 }
 
@@ -39,10 +76,18 @@ public protocol ArchiveDeleting {
 public final class DaemonControlClient: DaemonControlClienting {
   public let socketURL: URL
   private let timeoutSeconds: Int
+  /// `rerun` waits for a whole recover.sh run: the daemon's 120 s timeout plus
+  /// its SIGTERM/SIGKILL grace, with headroom.
+  private let rerunTimeoutSeconds: Int
 
-  public init(socketURL: URL = defaultDaemonSocketURL(), timeoutSeconds: Int = 1) {
+  public init(
+    socketURL: URL = defaultDaemonSocketURL(),
+    timeoutSeconds: Int = 1,
+    rerunTimeoutSeconds: Int = 150
+  ) {
     self.socketURL = socketURL
     self.timeoutSeconds = timeoutSeconds
+    self.rerunTimeoutSeconds = rerunTimeoutSeconds
   }
 
   public func ping() -> Bool {
@@ -110,17 +155,42 @@ public final class DaemonControlClient: DaemonControlClienting {
     return CompactResult(ok: false, errorMessage: message)
   }
 
-  private func sendRequest(_ payload: [String: Any]) -> [String: Any]? {
+  public func rerun(id: String) -> RerunResult {
+    guard !id.isEmpty else {
+      return RerunResult(ok: false, errorCode: "bad_request", errorMessage: "empty id")
+    }
+    guard let response = sendRequest(["op": "rerun", "id": id], timeoutSeconds: rerunTimeoutSeconds) else {
+      return RerunResult(ok: false, errorMessage: "no response from daemon")
+    }
+    guard (response["ok"] as? Bool) == true else {
+      let error = response["error"] as? [String: Any]
+      return RerunResult(
+        ok: false,
+        errorCode: error?["code"] as? String,
+        errorMessage: (error?["message"] as? String) ?? "re-run failed"
+      )
+    }
+    let text = (response["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    return RerunResult(
+      ok: true,
+      recovered: (response["recovered"] as? Bool) == true && text != nil,
+      text: text,
+      failureCategory: (response["failure_category"] as? String)
+        .map { RecoveryFailureCategory(rawValue: $0) ?? .unknown }
+    )
+  }
+
+  private func sendRequest(_ payload: [String: Any], timeoutSeconds: Int? = nil) -> [String: Any]? {
     guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
       return nil
     }
-    guard let response = exchange(body: body) else {
+    guard let response = exchange(body: body, timeoutSeconds: timeoutSeconds ?? self.timeoutSeconds) else {
       return nil
     }
     return try? JSONSerialization.jsonObject(with: response) as? [String: Any]
   }
 
-  private func exchange(body: Data) -> Data? {
+  private func exchange(body: Data, timeoutSeconds: Int) -> Data? {
     let path = socketURL.path
     let pathBytes = Array(path.utf8CString)
     guard pathBytes.count <= MemoryLayout.size(ofValue: sockaddr_un().sun_path) else {
