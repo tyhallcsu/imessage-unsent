@@ -4,9 +4,11 @@ wal-history/ buffer (issue #67) into a single JSON array on stdout.
 
 Each candidate is tagged with the source filename so the recovery report can
 distinguish "found in the live WAL" from "found in a snapshot taken N seconds
-before the retract", and with `text_source` ("text" or "attributedBody")
-naming the message column it was decoded from. Identical text payloads are
-deduped (first source wins).
+before the retract", with `text_source` ("text" or "attributedBody") naming
+the message column it was decoded from, and with `confidence` ("low" when an
+overflow chain was completed from the fallback database). Identical text
+payloads are deduped (first source wins, unless a later source has the same
+text at high confidence and the first only at low).
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ def main() -> int:
             if name.endswith(".db-wal"):
                 sources.append((args.history_dir / name, name))
 
-    seen: set[str] = set()
+    seen: dict[str, int] = {}
     merged: list[dict] = []
     for path, label in sources:
         try:
@@ -58,10 +60,14 @@ def main() -> int:
                 offset, text = candidate
                 # Full-text dedup (F-L8): a live-WAL candidate must not
                 # suppress a DIFFERENT history-buffer text sharing its
-                # 120-char prefix.
+                # 120-char prefix. A high-confidence copy replaces a
+                # low-confidence one of the same text.
                 if text in seen:
+                    previous = merged[seen[text]]
+                    if previous["confidence"] == "low" and candidate.confidence == "high":
+                        previous.update(offset=offset, source=label, confidence="high")
                     continue
-                seen.add(text)
+                seen[text] = len(merged)
                 merged.append({
                     "offset": offset,
                     "length": len(text),
@@ -71,6 +77,9 @@ def main() -> int:
                     # Which message column the text came from: "text" or
                     # "attributedBody". Additive; older readers ignore it.
                     "text_source": candidate.text_source,
+                    # "low" when an overflow chain was completed from the
+                    # fallback database (pages may postdate the unsend).
+                    "confidence": candidate.confidence,
                 })
         except OSError:
             continue

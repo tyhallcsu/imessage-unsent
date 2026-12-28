@@ -27,10 +27,11 @@ public struct DaemonConfig: Equatable {
   /// skips the chat.db clone and runs recover.sh in WAL-only mode. `0` disables.
   public var minFreeDiskGB: Int
   /// Cap on the archives directory's allocated bytes; the oldest archives are
-  /// deleted until it fits (#189). Default 5 GiB. `0` disables.
+  /// deleted until it fits (#189), except that archives holding recovered text
+  /// only lose their chat.db clone. Default 5 GiB. `0` disables.
   public var archiveMaxBytes: Int64
-  /// Archives older than this many days are deleted (#189). Default 30. `0`
-  /// disables.
+  /// Archives older than this many days are deleted (#189); archives holding
+  /// recovered text are kept. Default 30. `0` disables.
   public var archiveMaxAgeDays: Int
   public var notifications: NotificationConfig
   public var experimental: ExperimentalConfig

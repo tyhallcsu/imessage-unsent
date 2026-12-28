@@ -86,6 +86,7 @@ public struct RetractionEventProcessor {
       log("archive error rowid=\(event.rowid) error=\(error.localizedDescription)")
       let isFinal = (try? detector.markFailed(guid: event.guid)) ?? false
       if isFinal, let existing = archivePipeline.existingArchive(forGUID: event.guid) {
+        retire(existing.dir)
         _ = slimIfAllowed(existing.dir)
       }
       throw error
@@ -124,6 +125,7 @@ public struct RetractionEventProcessor {
     guard isFinal else {
       return .willRetry(archiveDir: complete.archiveDir)
     }
+    retire(complete.archiveDir)
     return .terminal(archiveDir: complete.archiveDir, slimmed: slimIfAllowed(complete.archiveDir))
   }
 
@@ -147,6 +149,17 @@ public struct RetractionEventProcessor {
     }
     if ran == nil {
       log("compact skipped dir=\(archiveDir.lastPathComponent) reason=rerun_in_progress")
+    }
+  }
+
+  /// Nothing will retry this event, so the byte cap may delete its archive
+  /// (`keep_failed_snapshots` or a failed slim leaves it looking like a pending
+  /// retry otherwise). Best effort: errors are logged, not thrown.
+  private func retire(_ archiveDir: URL) {
+    do {
+      try archivePipeline.markRetired(archiveDir)
+    } catch {
+      log("retire skipped dir=\(archiveDir.lastPathComponent) error=\(error.localizedDescription)")
     }
   }
 

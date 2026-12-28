@@ -164,7 +164,8 @@ final class RecoveredTextTests: XCTestCase {
       liveMessagesDir: liveDir,
       archivesDir: root.appendingPathComponent("archives", isDirectory: true),
       recoverScriptURL: script,
-      retentionLimit: 100
+      retentionLimit: 100,
+      freeSpaceProbe: { _ in nil }
     ).archive(
       event: RetractionDetected(
         rowid: 200, guid: UUID().uuidString, handle: "+15550001000", editedAt: 1_000
