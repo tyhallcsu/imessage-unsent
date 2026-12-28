@@ -141,12 +141,49 @@ def overflow_chain(data: bytes, guid: str) -> list[int]:
     return chain
 
 
+def wal_checksum(data: bytes, seed: tuple[int, int], big_endian: bool) -> tuple[int, int]:
+    """SQLite's WAL checksum of `data` (a multiple of 8 bytes) from `seed`."""
+    words = struct.unpack(("<" if not big_endian else ">") + f"{len(data) // 4}I", data)
+    s0, s1 = seed
+    for i in range(0, len(words), 2):
+        s0 = (s0 + words[i] + s1) & 0xFFFFFFFF
+        s1 = (s1 + words[i + 1] + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def rechecksum(data: bytes) -> bytes:
+    """Recompute the header and frame checksums after a test edits the WAL.
+
+    Frames carrying the header's salts chain from the header checksum, as
+    SQLite writes them. A run of frames from an older generation (other
+    salts) keeps its first frame's stored checksum (its seed, the older
+    header, is gone) and the rest of the run chains from it.
+    """
+    out = bytearray(data)
+    big = struct.unpack(">I", out[:4])[0] & 1 == 1
+    out[24:32] = struct.pack(">II", *wal_checksum(bytes(out[:24]), (0, 0), big))
+    header_salts = bytes(out[16:24])
+    state: dict[bytes, tuple[int, int]] = {}
+    for at in range(32, len(out) - FRAME_SIZE + 1, FRAME_SIZE):
+        salts = bytes(out[at + 8 : at + 16])
+        seed = state.get(salts)
+        if seed is None and salts == header_salts:
+            seed = struct.unpack(">II", out[24:32])
+        if seed is None:
+            state[salts] = struct.unpack(">II", out[at + 16 : at + 24])
+            continue
+        frame = bytes(out[at : at + 8]) + bytes(out[at + 24 : at + FRAME_SIZE])
+        state[salts] = wal_checksum(frame, seed, big)
+        out[at + 16 : at + 24] = struct.pack(">II", *state[salts])
+    return bytes(out)
+
+
 def drop_page(data: bytes, pgno: int, replacement: int = 0x7FFFFFF0) -> bytes:
     """Renumber every frame of `pgno` so the page is absent from the WAL."""
     out = bytearray(data)
     for at in frames_for(data, pgno):
         out[at : at + 4] = struct.pack(">I", replacement)
-    return bytes(out)
+    return rechecksum(bytes(out))
 
 
 def set_next(data: bytes, pgno: int, next_pgno: int) -> bytes:
@@ -154,7 +191,54 @@ def set_next(data: bytes, pgno: int, next_pgno: int) -> bytes:
     out = bytearray(data)
     for at in frames_for(data, pgno):
         out[at + 24 : at + 28] = struct.pack(">I", next_pgno)
-    return bytes(out)
+    return rechecksum(bytes(out))
+
+
+def poke_page(data: bytes, pgno: int, at: int, payload: bytes, checksum: bool = True) -> bytes:
+    """Overwrite bytes at offset `at` of every image of page `pgno`.
+
+    With checksum=False the frame checksums are left stale, as in a torn or
+    garbled frame.
+    """
+    out = bytearray(data)
+    for frame in frames_for(data, pgno):
+        start = frame + 24 + at
+        out[start : start + len(payload)] = payload
+    return rechecksum(bytes(out)) if checksum else bytes(out)
+
+
+def foreign_overflow_page(tag: str = "foreign") -> bytes:
+    """An overflow page image of another message: link 0, then lorem text."""
+    return struct.pack(">I", 0) + filler(PAGE_SIZE - 4, tag).encode("ascii")
+
+
+def append_frame(data: bytes, pgno: int, image: bytes, commit: int = 0) -> bytes:
+    """Append a frame (same salts as the header) holding `image` for `pgno`.
+
+    `commit` > 0 marks it a commit frame (the db size in pages after it).
+    """
+    assert len(image) == PAGE_SIZE
+    header = struct.pack(">II", pgno, commit) + data[16:24] + b"\x00" * 8
+    return rechecksum(data + header + image)
+
+
+def restart_generation(data: bytes, new_frames: list[tuple[int, bytes, int]]) -> bytes:
+    """Simulate a WAL restart: a new header with new salts, then `new_frames`
+    ((pgno, image, commit) each) written over the start of the file, while
+    the old generation's frames survive after them.
+
+    Real restarts overwrite old frames in place; inserting instead keeps the
+    original frames intact, which is the same as an old generation that was
+    longer by len(new_frames) frames.
+    """
+    header = bytearray(data[:32])
+    salt1, salt2 = struct.unpack(">II", header[16:24])
+    header[16:24] = struct.pack(">II", (salt1 + 1) & 0xFFFFFFFF, salt2 ^ 0x5A5A5A5A)
+    out = bytes(header)
+    for pgno, image, commit in new_frames:
+        assert len(image) == PAGE_SIZE
+        out += struct.pack(">II", pgno, commit) + bytes(header[16:24]) + b"\x00" * 8 + image
+    return rechecksum(out + data[32:])
 
 
 def main() -> int:

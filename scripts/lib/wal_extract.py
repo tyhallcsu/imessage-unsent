@@ -37,13 +37,19 @@ the rest of the payload sits on a chain of overflow pages (each: a 4-byte
 big-endian next-page number, then `usable - 4` payload bytes; 0 ends the
 chain). The record-header path follows that chain through the other frames of
 the same WAL (and, optionally, a fallback database file), so long messages are
-reassembled and decoded like short ones. A chain that cannot be completed —
-a page absent from the WAL, a cycle, a chain longer than the record declares —
-yields nothing for that value and is counted as `overflow_unfollowed`.
+reassembled and decoded like short ones. Only frames of the record's own
+WAL generation (salt pair, valid checksum chain) at or before its commit are
+used, never a later image of a page the unsend freed and another message
+reused. A chain that cannot be completed — a page absent from the WAL, a
+cycle, a chain longer than the record declares, reassembled text that is not
+clean UTF-8 — yields nothing for that value and is counted as
+`overflow_unfollowed`. A chain completed with fallback-database pages is
+reported at low confidence.
 
 `extract_candidates` still returns `(offset, text)` pairs; each pair is a
-`Candidate` carrying an extra `text_source` attribute (`"text"` or
-`"attributedBody"`) that tuple-unpacking callers never see.
+`Candidate` carrying extra `text_source` (`"text"` or `"attributedBody"`) and
+`confidence` (`"high"` or `"low"`) attributes that tuple-unpacking callers
+never see.
 """
 
 from __future__ import annotations
@@ -106,6 +112,12 @@ _MAX_OVERFLOW_PAGES = 4096
 TEXT_SOURCE_INLINE = "text"
 TEXT_SOURCE_ATTRIBUTED_BODY = "attributedBody"
 
+# "low" marks a value whose overflow chain was completed with pages from the
+# fallback database: those pages are the last checkpointed state, which may
+# postdate the unsend (a freed page reused by a later message).
+CONFIDENCE_HIGH = "high"
+CONFIDENCE_LOW = "low"
+
 
 class Candidate(tuple):
     """An `(offset, text)` pair that also records which column it came from.
@@ -114,9 +126,16 @@ class Candidate(tuple):
     `== [(offset, text)]` comparison working unchanged.
     """
 
-    def __new__(cls, offset: int, text: str, text_source: str = TEXT_SOURCE_INLINE):
+    def __new__(
+        cls,
+        offset: int,
+        text: str,
+        text_source: str = TEXT_SOURCE_INLINE,
+        confidence: str = CONFIDENCE_HIGH,
+    ):
         obj = super().__new__(cls, (offset, text))
         obj.text_source = text_source
+        obj.confidence = confidence
         return obj
 
     @property
@@ -155,14 +174,14 @@ def extract_candidates(
         hits.append(offset)
         start = offset + 1
 
-    seen: set[str] = set()
+    seen: dict[str, int] = {}
     results: list[Candidate] = []
     truncated_hits = 0
     eof_hits = 0
     overflow_hits = 0
     counts = _new_stats()
 
-    def emit(offset: int, text: str | None, text_source: str) -> None:
+    def emit(offset: int, text: str | None, text_source: str, confidence: str = CONFIDENCE_HIGH) -> None:
         if not text or not any(char.isprintable() for char in text):
             return
         # Dedup on the FULL text: two pre-retract page versions of a long
@@ -170,10 +189,14 @@ def extract_candidates(
         # prefix key silently discarded one of them (F-L8), potentially the
         # candidate whose exact length matches the retraction metadata.
         # An attributedBody copy identical to the inline text collapses too.
+        # A high-confidence copy of a low-confidence text replaces it.
         if text in seen:
+            index = seen[text]
+            if results[index].confidence == CONFIDENCE_LOW and confidence == CONFIDENCE_HIGH:
+                results[index] = Candidate(results[index].offset, text, results[index].text_source)
             return
-        seen.add(text)
-        results.append(Candidate(offset, text, text_source))
+        seen[text] = len(results)
+        results.append(Candidate(offset, text, text_source, confidence))
 
     for offset in hits:
         guid_end = offset + len(needle)
@@ -190,47 +213,46 @@ def extract_candidates(
             # Full payload (local part + overflow chain) when the record
             # spills off its leaf page and the chain can be followed.
             payload: bytes | None = None
+            db_pages = 0
             unfollowed = False
             if local < record_size and header_start + local + 4 <= len(data):
                 if pages is None:
                     pages = _PageSource(data, page_size, fallback_db)
-                payload = _reassemble_payload(data, offset, header_start, local, record_size, pages, counts)
-                if payload is None:
+                assembled = _reassemble_payload(data, offset, header_start, local, record_size, pages)
+                if assembled is None:
                     unfollowed = True
-                    counts["overflow_unfollowed"] += 1
                 else:
-                    counts["overflow_followed"] += 1
+                    payload, db_pages = assembled
 
-            def value(start: int, size: int) -> tuple[bytes, bool]:
-                """(bytes, complete) of a column that begins at file offset `start`."""
-                if payload is not None:
-                    rel = start - header_start
-                    return payload[rel : rel + size], True
-                end = start + size
-                return data[start : min(end, limit)], end <= limit
-
-            text_type, text_start, text_size = columns[guid_index + 1]
-            if text_type != 0 and text_size > 0:
-                raw, complete = value(text_start, text_size)
-                if not complete:
-                    if text_start + text_size > len(data) and limit == len(data):
-                        eof_hits += 1
-                    else:
-                        overflow_hits += 1
-                else:
-                    emit(offset, _decode_exact(raw), TEXT_SOURCE_INLINE)
-
-            for col_type, col_start, col_size in columns[guid_index + 2 :]:
-                if col_type < 12 or col_type % 2 or col_size < len(TYPEDSTREAM_MARKER):
-                    continue
-                raw, complete = value(col_start, col_size)
-                if raw[: len(TYPEDSTREAM_MARKER)] != TYPEDSTREAM_MARKER:
-                    continue
-                body = decode_nsstring_strict(raw)
-                if body is None and not complete:
-                    overflow_hits += 1
-                emit(offset, body, TEXT_SOURCE_ATTRIBUTED_BODY)
-                break
+            row = _read_row(data, columns, guid_index, header_start, limit, payload)
+            if row is None:
+                # A value read off the chain is not text (control characters
+                # or invalid UTF-8 in an exact-length slice): the chain holds
+                # foreign bytes. Treat it as unfollowed; keep local values.
+                payload, db_pages, unfollowed = None, 0, True
+                row = _read_row(data, columns, guid_index, header_start, limit, None)
+                assert row is not None
+            if unfollowed:
+                counts["overflow_unfollowed"] += 1
+            elif payload is not None:
+                counts["overflow_followed"] += 1
+                counts["overflow_db_pages"] += db_pages
+                if db_pages:
+                    counts["overflow_low_confidence"] += 1
+            values, row_overflow, row_eof = row
+            overflow_hits += row_overflow
+            eof_hits += row_eof
+            for text, text_source, spilled in values:
+                confidence = CONFIDENCE_LOW if spilled and db_pages else CONFIDENCE_HIGH
+                emit(offset, text, text_source, confidence)
+            if db_pages and warn:
+                print(
+                    f"wal_extract: overflow_low_confidence: GUID hit at offset {offset} "
+                    f"completed its overflow chain with {db_pages} page(s) from the "
+                    f"fallback database; those pages may postdate the unsend, so the "
+                    f"text is low confidence.",
+                    file=sys.stderr,
+                )
             if unfollowed and warn:
                 print(
                     f"wal_extract: overflow_unfollowed: GUID hit at offset {offset} "
@@ -321,6 +343,8 @@ def _new_stats() -> dict[str, int]:
       overflow pages that could not be followed. recover.sh turns a scan with
       no candidates and a non-zero count into `overflow_unfollowed`.
     - overflow_db_pages: overflow pages read from the fallback database.
+    - overflow_low_confidence: followed rows whose chain used fallback-database
+      pages; their candidates carry confidence "low".
     - truncated / eof: the existing scan-window and torn-frame drops.
     """
     return {
@@ -328,9 +352,91 @@ def _new_stats() -> dict[str, int]:
         "overflow_followed": 0,
         "overflow_unfollowed": 0,
         "overflow_db_pages": 0,
+        "overflow_low_confidence": 0,
         "truncated": 0,
         "eof": 0,
     }
+
+
+def _read_row(
+    data: bytes,
+    columns: list[tuple[int, int, int]],
+    guid_index: int,
+    header_start: int,
+    limit: int,
+    payload: bytes | None,
+) -> tuple[list[tuple[str | None, str, bool]], int, int] | None:
+    """Decode the `text` and `attributedBody` values of a located message row.
+
+    Returns ([(text, text_source, spilled), ...], overflow_hits, eof_hits),
+    where `spilled` marks a value read past the leaf's local part (off the
+    overflow chain in `payload`). Returns None when such a value is not
+    clean text — the chain carries foreign bytes — so the caller can retry
+    without the payload.
+    """
+    values: list[tuple[str | None, str, bool]] = []
+    overflow_hits = 0
+    eof_hits = 0
+
+    def value(start: int, size: int) -> tuple[bytes, bool, bool]:
+        """(bytes, complete, spilled) of a column starting at file offset `start`."""
+        end = start + size
+        if payload is not None and end > limit:
+            rel = start - header_start
+            return payload[rel : rel + size], True, True
+        return data[start : min(end, limit)], end <= limit, False
+
+    text_type, text_start, text_size = columns[guid_index + 1]
+    if text_type != 0 and text_size > 0:
+        raw, complete, spilled = value(text_start, text_size)
+        if not complete:
+            if text_start + text_size > len(data) and limit == len(data):
+                eof_hits += 1
+            else:
+                overflow_hits += 1
+        elif spilled:
+            # Exact length is known: invalid UTF-8 means foreign bytes, and
+            # the longest-valid-prefix fallback would pass a truncated
+            # message off as whole.
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            if not _clean_text(text):
+                return None
+            values.append((text, TEXT_SOURCE_INLINE, True))
+        else:
+            values.append((_decode_exact(raw), TEXT_SOURCE_INLINE, False))
+
+    for col_type, col_start, col_size in columns[guid_index + 2 :]:
+        if col_type < 12 or col_type % 2 or col_size < len(TYPEDSTREAM_MARKER):
+            continue
+        raw, complete, spilled = value(col_start, col_size)
+        if raw[: len(TYPEDSTREAM_MARKER)] != TYPEDSTREAM_MARKER:
+            continue
+        body = decode_nsstring_strict(raw)
+        if body is None and not complete:
+            overflow_hits += 1
+        if spilled and body is not None and not _clean_text(body):
+            return None
+        values.append((body, TEXT_SOURCE_ATTRIBUTED_BODY, spilled))
+        break
+    return values, overflow_hits, eof_hits
+
+
+def _clean_text(text: str) -> bool:
+    """No C0 control characters other than tab, CR and LF."""
+    return not any(char < " " and char not in "\t\r\n" for char in text)
+
+
+def _wal_checksum(chunk: bytes, seed: tuple[int, int], big_endian: bool) -> tuple[int, int]:
+    """SQLite's cumulative WAL checksum of `chunk` (a multiple of 8 bytes)."""
+    words = struct.unpack((">" if big_endian else "<") + f"{len(chunk) // 4}I", chunk)
+    s0, s1 = seed
+    for i in range(0, len(words), 2):
+        s0 = (s0 + words[i] + s1) & 0xFFFFFFFF
+        s1 = (s1 + words[i + 1] + s0) & 0xFFFFFFFF
+    return s0, s1
 
 
 class _PageSource:
@@ -341,31 +447,35 @@ class _PageSource:
     is read from the newest image at or before the first commit frame at or
     after F — the database state the record itself belongs to, since SQLite
     writes a row's overflow pages in the same transaction as its leaf (or an
-    earlier one). Only when no such frame exists does a later frame win, then
-    the fallback database. Risk: a page freed and reused by a later
-    transaction carries foreign bytes in its later images, and a WAL that
-    wrapped (restarted from the top with new salts) breaks the file-order ==
-    time-order assumption. `_reassemble_payload` rejects a chain whose links
-    or terminator don't match the record's declared length, and strict
-    decoding rejects most remaining garbage, but cannot rule it out.
+    earlier one). A later image is never used: an unsend frees the overflow
+    pages and a later message can reuse them, and its last page also ends
+    the chain with a 0 link, so the chain checks cannot tell it apart. With
+    no image at or before the commit the fallback database is tried (its
+    pages are reported as low confidence), else the chain is unfollowed.
+
+    Only frames of the record's own WAL generation count. A WAL restart
+    rewrites the file from the top with new salts, so an older generation's
+    frames can sit after newer ones and file order is not time order. Frames
+    are grouped by their salt pair and checked against SQLite's cumulative
+    checksum; a frame that fails it (torn or garbled), and every later frame
+    of its generation, is ignored, as SQLite itself would. The current
+    generation chains from the WAL header's checksum. An older generation's
+    header is gone, so its first surviving frame is taken on trust and the
+    rest of that generation chain from it.
     """
 
     def __init__(self, data: bytes, page_size: int | None, fallback_db: Path | None):
         self.data = data
         self.page_size = page_size
-        self.frames: dict[int, list[int]] = {}
-        self.commits: list[int] = []
-        self.frame_count = 0
+        # (salts, pgno) -> indices of valid frames, in file order.
+        self.frames: dict[tuple[bytes, int], list[int]] = {}
+        # salts -> indices of valid commit frames / last valid frame.
+        self.commits: dict[bytes, list[int]] = {}
+        self.last: dict[bytes, int] = {}
+        # frame index -> salts, for valid frames only.
+        self.generation: dict[int, bytes] = {}
         if page_size is not None:
-            frame_size = _WAL_FRAME_HEADER_SIZE + page_size
-            self.frame_count = max(0, (len(data) - _WAL_HEADER_SIZE) // frame_size)
-            for index in range(self.frame_count):
-                at = _WAL_HEADER_SIZE + index * frame_size
-                pgno, commit = struct.unpack(">II", data[at : at + 8])
-                if pgno:
-                    self.frames.setdefault(pgno, []).append(index)
-                if commit:
-                    self.commits.append(index)
+            self._index_frames(data, page_size)
         self.db_path: Path | None = None
         if fallback_db is not None and page_size is not None:
             try:
@@ -380,21 +490,67 @@ class _PageSource:
                 if db_page_size == page_size:
                     self.db_path = fallback_db
 
-    def horizon(self, offset: int) -> int:
-        """Index of the commit frame closing the transaction holding `offset`."""
-        if self.page_size is None or offset < _WAL_HEADER_SIZE:
-            return self.frame_count - 1
-        frame = (offset - _WAL_HEADER_SIZE) // (_WAL_FRAME_HEADER_SIZE + self.page_size)
-        at = bisect.bisect_left(self.commits, frame)
-        return self.commits[at] if at < len(self.commits) else self.frame_count - 1
+    def _index_frames(self, data: bytes, page_size: int) -> None:
+        big_endian = struct.unpack(">I", data[:4])[0] == 0x377F0683
+        header_salts = data[16:24]
+        header_seed: tuple[int, int] | None = struct.unpack(">II", data[24:32])
+        if _wal_checksum(data[:24], (0, 0), big_endian) != header_seed:
+            header_seed = None
+        # salts -> checksum of the last valid frame, or None once broken.
+        state: dict[bytes, tuple[int, int] | None] = {}
+        frame_size = _WAL_FRAME_HEADER_SIZE + page_size
+        frame_count = max(0, (len(data) - _WAL_HEADER_SIZE) // frame_size)
+        for index in range(frame_count):
+            at = _WAL_HEADER_SIZE + index * frame_size
+            pgno, commit = struct.unpack(">II", data[at : at + 8])
+            salts = data[at + 8 : at + 16]
+            stored = struct.unpack(">II", data[at + 16 : at + 24])
+            if salts in state:
+                seed = state[salts]
+                if seed is None:
+                    continue
+            elif salts == header_salts:
+                seed = header_seed
+                if seed is None:
+                    state[salts] = None
+                    continue
+            else:
+                seed = None  # older generation: its first frame is trusted
+            if seed is not None:
+                chunk = data[at : at + 8] + data[at + _WAL_FRAME_HEADER_SIZE : at + frame_size]
+                if _wal_checksum(chunk, seed, big_endian) != stored:
+                    state[salts] = None
+                    continue
+            state[salts] = stored
+            self.generation[index] = salts
+            self.last[salts] = index
+            if pgno:
+                self.frames.setdefault((salts, pgno), []).append(index)
+            if commit:
+                self.commits.setdefault(salts, []).append(index)
 
-    def page(self, pgno: int, horizon: int) -> tuple[bytes | None, bool]:
+    def horizon(self, offset: int) -> tuple[bytes, int] | None:
+        """(generation salts, index of the commit frame closing the transaction
+        holding `offset`), or None when that frame is not a valid WAL frame."""
+        if self.page_size is None or offset < _WAL_HEADER_SIZE:
+            return None
+        frame = (offset - _WAL_HEADER_SIZE) // (_WAL_FRAME_HEADER_SIZE + self.page_size)
+        salts = self.generation.get(frame)
+        if salts is None:
+            return None
+        commits = self.commits.get(salts, [])
+        at = bisect.bisect_left(commits, frame)
+        # No commit yet: an open transaction; its frames up to the last one.
+        return salts, commits[at] if at < len(commits) else self.last[salts]
+
+    def page(self, pgno: int, horizon: tuple[bytes, int]) -> tuple[bytes | None, bool]:
         """(page image, came_from_fallback_db) for `pgno`, or (None, False)."""
         assert self.page_size is not None
-        indices = self.frames.get(pgno)
-        if indices:
-            at = bisect.bisect_right(indices, horizon)
-            index = indices[at - 1] if at else indices[-1]
+        salts, limit = horizon
+        indices = self.frames.get((salts, pgno), [])
+        at = bisect.bisect_right(indices, limit)
+        if at:
+            index = indices[at - 1]
             start = _WAL_HEADER_SIZE + index * (_WAL_FRAME_HEADER_SIZE + self.page_size) + _WAL_FRAME_HEADER_SIZE
             return self.data[start : start + self.page_size], False
         if self.db_path is not None:
@@ -416,15 +572,16 @@ def _reassemble_payload(
     local: int,
     record_size: int,
     pages: _PageSource,
-    counts: dict[str, int],
-) -> bytes | None:
-    """Local payload + overflow chain, exactly `record_size` bytes, or None.
+) -> tuple[bytes, int] | None:
+    """(local payload + overflow chain, pages read from the fallback db), or None.
 
-    None when the chain cannot be completed: the first-overflow pointer lies
-    outside the leaf page, a page is missing, a page repeats (cycle), a link
-    is 0 before the declared length is reached, or the last page's link is
-    not 0 (the chain is longer than the record says — a reused page). The hop
-    count is bounded by the declared length and `_MAX_OVERFLOW_PAGES`.
+    The payload is exactly `record_size` bytes. None when the chain cannot be
+    completed: the record's frame is not a valid WAL frame, the
+    first-overflow pointer lies outside the leaf page, a page is missing, a
+    page repeats (cycle), a link is 0 before the declared length is reached,
+    or the last page's link is not 0 (the chain is longer than the record
+    says — a reused page). The hop count is bounded by the declared length
+    and `_MAX_OVERFLOW_PAGES`.
     """
     if pages.page_size is None:
         return None
@@ -437,6 +594,8 @@ def _reassemble_payload(
     if hops > _MAX_OVERFLOW_PAGES:
         return None
     horizon = pages.horizon(offset)
+    if horizon is None:
+        return None
     parts = [data[header_start:pointer_at]]
     pgno = struct.unpack(">I", data[pointer_at : pointer_at + 4])[0]
     seen: set[int] = set()
@@ -456,8 +615,7 @@ def _reassemble_payload(
         pgno = struct.unpack(">I", image[:4])[0]
     if pgno != 0:
         return None
-    counts["overflow_db_pages"] += db_pages
-    return b"".join(parts)
+    return b"".join(parts), db_pages
 
 
 def _varint(data: bytes, pos: int, end: int) -> tuple[int, int] | None:
@@ -721,6 +879,7 @@ def main() -> int:
                         "text": candidate.text,
                         "text_b64": base64.b64encode(candidate.text.encode("utf-8")).decode("ascii"),
                         "text_source": candidate.text_source,
+                        "confidence": candidate.confidence,
                     }
                     for candidate in results
                 ],
