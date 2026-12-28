@@ -5,15 +5,17 @@ title: 'fix(<area>): <one-line summary>'
 labels: ['type:bug']
 ---
 
+**This report is public.** Use invented examples only. Never upload a database, WAL, archive, export, diagnostic bundle or screenshot of Messages. For vulnerabilities follow [private reporting guidance](https://github.com/tyhallcsu/imessage-unsent/blob/main/SECURITY.md#reporting-a-vulnerability).
+
 ## What's broken
 
 <!-- One paragraph. -->
 
 ## Reproduction
 
-1. 
-2. 
-3. 
+1. Prepare synthetic input.
+2. Describe the action.
+3. Describe the result.
 
 ## Expected
 
@@ -21,7 +23,7 @@ labels: ['type:bug']
 
 ## Actual
 
-<!-- What actually happens. Include error output in a fenced block. -->
+<!-- What actually happens. Summarize the error using synthetic values. Remove paths, tokens and personal details. -->
 
 ```
 ```
@@ -29,7 +31,7 @@ labels: ['type:bug']
 ## Environment
 
 - macOS version: <!-- e.g. 15.6 (Darwin 24.6) -->
-- Commit / tag: 
+- Commit / tag:
 - Handle format used (E.164 vs Apple ID):
 - Full Disk Access granted to terminal: yes / no
 
