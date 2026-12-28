@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-09",
+  "updated": "2026-12-28",
   "session": "failed-unsend archive bloat",
   "dashboard": "docs/dashboard/index.html",
   "items": [
@@ -196,6 +196,20 @@
     { "id": 50, "task": "Cut v0.6.4 after round 2", "status": "done", "evidence": "v0.6.4 published 2026-12-11 10:28Z as Latest (6 assets, ad-hoc signed); daemon 0.6.4 + app 0.6.4 installed, FDA re-toggled, 0 permission errors since 10:23:20Z, make doctor all PASS" },
     { "id": 51, "task": "wal_extract.py: follow SQLite overflow chains (long messages)", "status": "done", "evidence": "#217 merged bf57930; re-run on archive 440485 recovered all 5,784 chars from the archived WAL and both wal-history snapshots (2026-12-10)" },
     { "id": 52, "task": "Failure category overflow_unfollowed + warnings in report", "status": "done", "evidence": "#217: recover.sh + wal-stats.json; daemon/GUI enums + terminal category" },
-    { "id": 53, "task": "Docs: disclose >4 KB message limit", "status": "done", "evidence": "#217: README Limitations + docs/recovery-vectors.md" }
+    { "id": 53, "task": "Docs: disclose >4 KB message limit", "status": "done", "evidence": "#217: README Limitations + docs/recovery-vectors.md" },
+    { "id": 54, "task": "Re-run recovery on an existing archive (socket rerun + GUI button)", "status": "done", "evidence": "#225 merged 985a317" },
+    { "id": 55, "task": "Tests stop probing the real disk; flaky low-disk test fixed", "status": "done", "evidence": "#224 merged e69f55d" },
+    { "id": 56, "task": "#25 slice: envelope AAD binding + atomic staging", "status": "done", "evidence": "#227 merged 2a544f7" },
+    { "id": 57, "task": "Docs refresh + make ci-local", "status": "done", "evidence": "#226 merged ed2451c" },
+    { "id": 58, "task": "Audit v0.6.4 (read-only): 8 findings", "status": "done", "evidence": "imu-audit; all fixed by #227/#228/#229" },
+    { "id": 59, "task": "P1: caps never delete recovered text", "status": "done", "evidence": "#228 merged d0f0933" },
+    { "id": 60, "task": "P2: pruning failure no longer throws out of archive()", "status": "done", "evidence": "#228" },
+    { "id": 61, "task": "Overflow chains: no post-commit / foreign-salt frames", "status": "done", "evidence": "#229 merged c527c1b" },
+    { "id": 62, "task": "Reject C0 control chars; low confidence for DB-filled chains", "status": "done", "evidence": "#229" },
+    { "id": 63, "task": "Due-retry archives slimmed, not deleted", "status": "done", "evidence": "#228" },
+    { "id": 64, "task": "Cut v0.6.5", "status": "blocked", "evidence": "needs owner OK" },
+    { "id": 65, "task": "Latency perf test flaky under load", "status": "pending", "evidence": "no issue filed yet" },
+    { "id": 66, "task": "Fixture build byte-deterministic under load", "status": "done", "evidence": "#230 merged fb5f1af" },
+    { "id": 67, "task": "GitHub macOS runner capacity", "status": "blocked", "evidence": "cancelled jobs gated locally on PR head SHAs" }
   ]
 }

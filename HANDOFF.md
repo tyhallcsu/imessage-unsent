@@ -3,11 +3,34 @@
 Crash-safe state-of-record. If a session died mid-flight, start here, then **re-verify
 everything** — this file is a lead, not a fact.
 
-- **Last updated:** 2026-12-11
-- **Verified position:** `main` @ `2df07cc` (tag `v0.6.4`), v0.6.4 installed; 1 open PR (#210, needs a second human reviewer)
-- **Status:** v0.6.4 released and installed; next: optional re-run on archive 440485, #210 review
+- **Last updated:** 2026-12-28
+- **Verified position:** `main` @ `985a317` (latest tag `v0.6.4`, installed); #224–#230 merged since, unreleased
+- **Status:** audit fixes + re-run recovery merged; next: cut v0.6.5 (needs your OK)
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
+
+## Status 2026-12-28 — audit fixes, re-run recovery, deterministic fixtures
+
+A read-only audit of v0.6.4 (worker imu-audit) found 8 defects (2 P1, 2 P2, 4 P3). All are fixed and merged:
+
+| PR | Change | Merge |
+|---|---|---|
+| #224 | ArchivePipeline tests inject a nil free-space probe (no real-disk probing); flaky low-disk test fixed; BoundedProcessRunner timeout 1 s → 3 s | `e69f55d` |
+| #227 | #25 slice: envelope bound to its record (AES-GCM AAD = `archiveID/relativePath`); staging leaf made atomically with mkdir(2) | `2a544f7` |
+| #226 | CLAUDE.md in-flight refresh, docs/PROGRESS.md, `make ci-local` | `ed2451c` |
+| #228 | **P1:** age/byte caps and due-retry pruning slim archives with recovered text instead of deleting them; a failed delete no longer throws out of `archive()` | `d0f0933` |
+| #229 | Overflow chains never use post-commit or foreign-generation (salt) frames; C0 control chars rejected; DB-filled chains marked `confidence: "low"` | `c527c1b` |
+| #230 | `build-fixture.sh` pins the WAL page-1 change counter, so fixtures are byte-identical under load (8/30 mismatches → 0/30) | `fb5f1af` |
+| #225 | Socket op `rerun` + GUI "Re-run recovery"; per-archive recovery lock, so a busy archive is never deleted or slimmed | `985a317` |
+
+- **CI note:** GitHub's macOS runners were short on capacity all day; cancelled jobs were run locally on each PR head SHA as the gate (daemon 272 tests / 0 failures on #230, etc.).
+- **Needs you:**
+  - OK to cut **v0.6.5** (everything above is unreleased; installed build is still 0.6.4).
+  - #25 keychain backend decision (bundle vs file-based ACL).
+  - Apple signing secrets for notarized releases.
+  - #15/#16/#88 Restore mode stays ethics-gated.
+- **Author note:** commit `ef89f73` (first #25 slice, already on main) carries a workstation author identity rather than `tyhallcsu`. Not rewritten (history rewrite + force-push is off-limits); flagging for your call.
+- **Open follow-up:** latency perf test is flaky under heavy load (roadmap 65); no issue filed yet.
 
 ## Status 2026-12-11 — v0.6.4 released and installed
 
