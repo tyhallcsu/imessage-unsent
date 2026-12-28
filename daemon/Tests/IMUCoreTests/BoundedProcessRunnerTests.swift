@@ -61,7 +61,10 @@ final class BoundedProcessRunnerTests: XCTestCase {
       echo done > "$1/done"
       """
     )
-    let runner = BoundedProcessRunner(timeout: 1, terminationGrace: 0.5, outputByteCap: 1024)
+    // 3 s, not 1 s: under `swift test --parallel` a loaded host can take over a
+    // second just to exec bash, so the child had not written `started` yet and
+    // the follow-up ok.sh run timed out too. Still far below the 10 s sleep.
+    let runner = BoundedProcessRunner(timeout: 3, terminationGrace: 0.5, outputByteCap: 1024)
 
     let started = Date()
     let result = runner.run(executableURL: hang, arguments: [markers.path])
@@ -77,7 +80,7 @@ final class BoundedProcessRunnerTests: XCTestCase {
       "child must be killed before it finishes sleeping"
     )
     // Must return promptly even though the orphaned `sleep` still holds the pipe:
-    // timeout(1) + SIGTERM grace(0.5) + two bounded drains(0.5 each) + slack.
+    // timeout(3) + SIGTERM grace(0.5) + two bounded drains(0.5 each) + slack.
     XCTAssertLessThan(elapsed, 8, "timeout path must not hang on a lingering grandchild")
 
     // The runner is stateless and must work again right after a timeout.

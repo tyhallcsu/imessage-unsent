@@ -299,7 +299,8 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     let pipeline = ArchivePipeline(
       liveMessagesDir: try makeLiveDir(),
       archivesDir: archivesDir,
-      recoverScriptURL: try makeScript("unused.sh", body: "#!/usr/bin/env bash\n")
+      recoverScriptURL: try makeScript("unused.sh", body: "#!/usr/bin/env bash\n"),
+      freeSpaceProbe: { _ in nil }
     )
     let dir = archivesDir.appendingPathComponent("2026-04-30T120000Z-7", isDirectory: true)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

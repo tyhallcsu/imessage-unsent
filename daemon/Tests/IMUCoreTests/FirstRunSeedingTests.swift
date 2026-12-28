@@ -367,7 +367,8 @@ extension FirstRunSeedingTests {
       liveMessagesDir: liveDir,
       archivesDir: root.appendingPathComponent("archives", isDirectory: true),
       recoverScriptURL: scriptURL,
-      retentionLimit: 500
+      retentionLimit: 500,
+      freeSpaceProbe: { _ in nil }
     )
     return try pipeline.archive(
       event: RetractionDetected(

@@ -48,7 +48,8 @@ final class ReviewD2ByteCapDeletesCompactedBeforeCloneTests: XCTestCase {
       retentionLimit: 25,
       maxArchiveBytes: 1_073_741_824,
       maxArchiveAgeDays: 0,
-      allocatedSizeProbe: { sizes[$0.lastPathComponent] ?? 0 }
+      allocatedSizeProbe: { sizes[$0.lastPathComponent] ?? 0 },
+      freeSpaceProbe: { _ in nil }
     )
 
     try pipeline.pruneArchives(

@@ -161,7 +161,8 @@ final class ReadReceiptDetectionTests: XCTestCase {
       liveMessagesDir: liveDir,
       archivesDir: root.appendingPathComponent("archives", isDirectory: true),
       recoverScriptURL: recoverScript,
-      retentionLimit: 100
+      retentionLimit: 100,
+      freeSpaceProbe: { _ in nil }
     )
 
     let event = RetractionDetected(
