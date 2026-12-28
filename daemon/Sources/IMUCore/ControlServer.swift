@@ -47,6 +47,11 @@ public final class ControlServer {
   private let acceptQueue = DispatchQueue(label: "com.imu.control.accept")
   private let clientQueue = DispatchQueue(label: "com.imu.control.client", attributes: .concurrent)
   private let clientSemaphore = DispatchSemaphore(value: 4)
+  /// Reruns hold a client for a whole recover.sh run, so they give their
+  /// `clientSemaphore` slot back and count against this pool instead: ping and
+  /// status must always find a free slot. Over the cap, a rerun gets `busy`.
+  private let rerunSemaphore = DispatchSemaphore(value: ControlServer.maxConcurrentReruns)
+  static let maxConcurrentReruns = 4
 
   private var acceptSource: DispatchSourceRead?
   // Signaled by the accept source's cancel handler once the listen fd has been
@@ -236,17 +241,18 @@ public final class ControlServer {
         Darwin.close(clientFD)
         continue
       }
+      let slot = ClientSlot(clientSemaphore)
       clientQueue.async { [weak self] in
         defer {
           Darwin.close(clientFD)
-          self?.clientSemaphore.signal()
+          slot.release()
         }
-        self?.handleClient(fd: clientFD)
+        self?.handleClient(fd: clientFD, slot: slot)
       }
     }
   }
 
-  private func handleClient(fd: Int32) {
+  private func handleClient(fd: Int32, slot: ClientSlot) {
     Self.setReadWriteTimeout(fd: fd, seconds: 2)
 
     guard let line = Self.readLine(fd: fd, maxBytes: 4096) else {
@@ -254,8 +260,50 @@ public final class ControlServer {
       return
     }
 
+    // A long-running op leaves the shared client pool before it runs.
+    if Self.requestOp(line: line) == "rerun" {
+      slot.release()
+      guard rerunSemaphore.wait(timeout: .now()) == .success else {
+        writeResponse(fd: fd, data: makeError(code: "busy", message: "too many reruns are running"))
+        return
+      }
+      defer { rerunSemaphore.signal() }
+      writeResponse(fd: fd, data: dispatch(line: line))
+      return
+    }
+
     let response = dispatch(line: line)
     writeResponse(fd: fd, data: response)
+  }
+
+  private static func requestOp(line: Data) -> String? {
+    guard line.first == 0x7B /* '{' */,
+          let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+      return nil
+    }
+    return object["op"] as? String
+  }
+
+  /// One `clientSemaphore` slot; `release()` signals it at most once, so a
+  /// handler can hand it back early and the accept path's cleanup stays safe.
+  private final class ClientSlot {
+    private let semaphore: DispatchSemaphore
+    private let lock = NSLock()
+    private var released = false
+
+    init(_ semaphore: DispatchSemaphore) {
+      self.semaphore = semaphore
+    }
+
+    func release() {
+      lock.lock()
+      let first = !released
+      released = true
+      lock.unlock()
+      if first {
+        semaphore.signal()
+      }
+    }
   }
 
   private func dispatch(line: Data) -> Data {
@@ -473,7 +521,9 @@ public final class ControlServer {
   /// Re-runs recover.sh on an existing archive's own files (no live
   /// ~/Library/Messages access, no new archive). Blocks this client's handler
   /// for up to the pipeline's recovery timeout; clients must wait that long.
-  /// A second rerun of the same archive while one runs gets `busy`.
+  /// The handler has already left the shared client pool (`handleClient`), so
+  /// this wait never starves ping/status. A second rerun of the same archive
+  /// while one runs gets `busy`.
   private func makeRerun(id rawId: String?) -> Data {
     guard let archivePipeline else {
       return makeError(code: "unavailable", message: "rerun is not available in this daemon")

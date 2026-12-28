@@ -587,3 +587,55 @@ extension ControlServerRerunTests {
     XCTAssertEqual(status?["ok"] as? Bool, true, "status got no answer while reruns ran: \(String(describing: status))")
   }
 }
+
+extension ControlServerRerunTests {
+  /// Reruns left the shared client pool, so their own pool must be bounded:
+  /// past `maxConcurrentReruns` a rerun is refused with `busy` straight away
+  /// instead of starting another recover.sh, and ping still answers.
+  func testRerunOverTheConcurrencyCapIsBusyAndPingStillAnswers() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed")
+    try Data(repeating: 1, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db-wal"))
+    let cap = ControlServer.maxConcurrentReruns
+    let ids = (0...cap).map { "2026-04-30T13000\($0)Z-30\($0)" }
+    for id in ids {
+      try FileManager.default.copyItem(at: archiveDir, to: archivesDir.appendingPathComponent(id, isDirectory: true))
+    }
+    let release = workDir.appendingPathComponent("release")
+    let script = try makeExecutableScript(name: "slow-rerun.sh", body: """
+    #!/bin/bash
+    while [[ $# -gt 0 ]]; do [[ "$1" == "--work" ]] && work="$2"; shift; done
+    touch "$work/started"
+    for _ in $(seq 1 600); do [[ -e '\(release.path)' ]] && break; sleep 0.1; done
+    echo '{"schema_version":1,"recovered":{"text_b64":null,"failure_category":"wal_buffer_miss"}}'
+    """)
+    try startServer(recoverScript: script)
+    defer { FileManager.default.createFile(atPath: release.path, contents: Data()) }
+
+    let group = DispatchGroup()
+    for id in ids.prefix(cap) {
+      group.enter()
+      DispatchQueue.global().async {
+        _ = try? self.roundTrip(#"{"op":"rerun","id":"\#(id)"}"#, timeout: 90)
+        group.leave()
+      }
+    }
+    for id in ids.prefix(cap) {
+      try waitForFile(archivesDir.appendingPathComponent(id).appendingPathComponent("started"), seconds: 30)
+    }
+
+    let extra = try? roundTrip(#"{"op":"rerun","id":"\#(ids[cap])"}"#)
+    let ping = try? roundTrip(#"{"op":"ping"}"#)
+
+    FileManager.default.createFile(atPath: release.path, contents: Data())
+    _ = group.wait(timeout: .now() + 60)
+    XCTAssertEqual(extra?["ok"] as? Bool, false)
+    XCTAssertEqual((extra?["error"] as? [String: Any])?["code"] as? String, "busy")
+    XCTAssertFalse(
+      FileManager.default.fileExists(
+        atPath: archivesDir.appendingPathComponent(ids[cap]).appendingPathComponent("started").path
+      ),
+      "a rerun over the cap still ran recover.sh"
+    )
+    XCTAssertEqual(ping?["ok"] as? Bool, true, "ping got no answer while reruns ran: \(String(describing: ping))")
+  }
+}
