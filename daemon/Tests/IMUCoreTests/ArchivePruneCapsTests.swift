@@ -161,7 +161,8 @@ final class ArchivePruneCapsTests: XCTestCase {
       maxArchiveBytes: maxBytes,
       maxArchiveAgeDays: maxAgeDays,
       allocatedSizeProbe: { sizes[$0.lastPathComponent] ?? 0 },
-      now: { [now] in now }
+      now: { [now] in now },
+      freeSpaceProbe: { _ in nil }
     )
   }
 

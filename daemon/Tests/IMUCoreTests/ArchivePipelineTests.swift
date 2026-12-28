@@ -18,7 +18,10 @@ final class ArchivePipelineTests: XCTestCase {
       liveMessagesDir: liveDir,
       archivesDir: archivesDir,
       recoverScriptURL: repoRoot().appendingPathComponent("scripts/recover.sh", isDirectory: false),
-      retentionLimit: 100
+      retentionLimit: 100,
+      // The default probe reads the real volume and skips the chat.db clone
+      // below 5 GB free, which made this test flaky on CI runners.
+      freeSpaceProbe: { _ in nil }
     )
     let event = RetractionDetected(
       rowid: 200,
@@ -49,6 +52,48 @@ final class ArchivePipelineTests: XCTestCase {
     XCTAssertNotNil(recovered["text_b64"] as? String)
   }
 
+  /// The 2026-12-11 CI flake, made deterministic: with the test volume under the
+  /// 5 GB default, the pipeline skips the chat.db clone and recovers from the WAL
+  /// alone. That is the exact failure signature (no chat.db, `present == false`,
+  /// nil mtimes, `recovered == true`), so tests must inject `freeSpaceProbe`.
+  func testFixtureArchiveOnALowDiskVolumeSkipsTheChatDBClone() throws {
+    let root = try makeTemporaryDirectory()
+    defer {
+      try? FileManager.default.removeItem(at: root)
+    }
+
+    let liveDir = root.appendingPathComponent("Messages", isDirectory: true)
+    try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+    try copyFixtureDBFamily(to: liveDir)
+
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: liveDir,
+      archivesDir: root.appendingPathComponent("archives", isDirectory: true),
+      recoverScriptURL: repoRoot().appendingPathComponent("scripts/recover.sh", isDirectory: false),
+      retentionLimit: 100,
+      freeSpaceProbe: { _ in ArchivePipeline.defaultMinFreeDiskBytes - 1 }
+    )
+    let complete = try pipeline.archive(
+      event: RetractionDetected(
+        rowid: 200,
+        guid: "00000000-0000-0000-0000-000000000001",
+        handle: "+15551234567",
+        editedAt: 797_000_030_000_000_010
+      ),
+      detectedAt: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+
+    XCTAssertTrue(complete.recovered)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: complete.archiveDir.appendingPathComponent("chat.db").path))
+    let manifest = try readJSON(complete.archiveDir.appendingPathComponent("manifest.json"))
+    XCTAssertEqual(manifest["snapshot_skipped_reason"] as? String, ArchiveManifest.snapshotSkippedLowDisk)
+    let snapFiles = try XCTUnwrap(manifest["snap_files"] as? [String: Any])
+    let chatDB = try XCTUnwrap(snapFiles["chat.db"] as? [String: Any])
+    XCTAssertEqual(chatDB["present"] as? Bool, false)
+    XCTAssertNil(chatDB["source_mtime"])
+    XCTAssertNil(chatDB["archive_mtime"])
+  }
+
   func testArchivePipelineKeepsArchiveWhenRecoveryFailsAndPrunesOldArchives() throws {
     let root = try makeTemporaryDirectory()
     defer {
@@ -75,7 +120,8 @@ final class ArchivePipelineTests: XCTestCase {
       liveMessagesDir: liveDir,
       archivesDir: archivesDir,
       recoverScriptURL: failingRecover,
-      retentionLimit: 2
+      retentionLimit: 2,
+      freeSpaceProbe: { _ in nil }
     )
 
     let complete = try pipeline.archive(
@@ -119,7 +165,8 @@ final class ArchivePipelineTests: XCTestCase {
       liveMessagesDir: liveDir,
       archivesDir: archivesDir,
       recoverScriptURL: chatty,
-      retentionLimit: 100
+      retentionLimit: 100,
+      freeSpaceProbe: { _ in nil }
     )
 
     let started = Date()
@@ -164,7 +211,8 @@ final class ArchivePipelineTests: XCTestCase {
       recoverScriptURL: hang,
       retentionLimit: 100,
       recoveryTimeout: 1,
-      terminationGrace: 0.5
+      terminationGrace: 0.5,
+      freeSpaceProbe: { _ in nil }
     )
 
     let started = Date()
@@ -305,7 +353,8 @@ extension ArchivePipelineTests {
       archivesDir: root.appendingPathComponent("archives", isDirectory: true),
       recoverScriptURL: repoRoot().appendingPathComponent("scripts/recover.sh", isDirectory: false),
       retentionLimit: 100,
-      walSnapshotter: snapshotter
+      walSnapshotter: snapshotter,
+      freeSpaceProbe: { _ in nil }
     )
 
     let complete = try pipeline.archive(event: fixtureRetraction())
@@ -344,7 +393,8 @@ extension ArchivePipelineTests {
       liveMessagesDir: liveDir,
       archivesDir: root.appendingPathComponent("archives", isDirectory: true),
       recoverScriptURL: repoRoot().appendingPathComponent("scripts/recover.sh", isDirectory: false),
-      retentionLimit: 100
+      retentionLimit: 100,
+      freeSpaceProbe: { _ in nil }
     )
     let complete = try pipeline.archive(event: fixtureRetraction())
     XCTAssertFalse(
