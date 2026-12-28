@@ -11,7 +11,7 @@ SHELL_SOURCES := scripts/*.sh scripts/lib/*.sh script/*.sh tests/fixtures/*.sh t
 .PHONY: fixture fixture-check shellcheck python-check bats python-test test \
 	daemon-build daemon-test daemon-install daemon-uninstall \
 	gui-build gui-test gui-run swift-test \
-	doctor rc-smoke icon signing-status sign-local \
+	doctor ci-local rc-smoke icon signing-status sign-local \
 	release release-notes
 
 fixture:
@@ -84,6 +84,11 @@ sign-local:
 
 doctor:
 	bash scripts/app_doctor.sh
+
+# Local mirror of the CI checks (shellcheck, ruff, fixture determinism, pytest,
+# bats, README link check); skips actionlint and the Swift suites. See scripts/ci_local.sh.
+ci-local:
+	bash scripts/ci_local.sh
 
 # Local "release-candidate smoke" — runs shellcheck + both swift test suites,
 # builds the daemon tarball + GUI .app zip via build-release.sh, generates
