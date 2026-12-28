@@ -9,7 +9,12 @@ import Foundation
 /// `ArchiveKeyProvider` so that choice lands in one place.
 ///
 /// What this file does provide:
-/// - the `IMU1` envelope: 4-byte magic + 12-byte nonce + ciphertext + 16-byte tag
+/// - the `IMU1` envelope: 4-byte magic + 12-byte nonce + ciphertext + 16-byte tag.
+///   The record identity (`archiveID + "/" + relativePath`) is bound in as
+///   AES-GCM authenticated data (not stored in the envelope), so a sealed file
+///   moved or swapped onto another record fails to open. The byte layout is
+///   unchanged; the AAD is a new requirement of the format, which has never
+///   shipped wired in.
 /// - fail-closed key handling: a key-fetch failure is an error, never a new key
 ///   and never a plaintext fallback
 /// - staging of a compacted, successfully-recovered archive into a sibling
@@ -75,8 +80,14 @@ public enum ArchiveEnvelope {
     data.count >= magic.count && data.prefix(magic.count) == magic
   }
 
-  public static func seal(_ plaintext: Data, using key: SymmetricKey) throws -> Data {
-    let box = try AES.GCM.seal(plaintext, using: key)
+  /// Authenticated-data string that binds a sealed file to its record.
+  public static func context(archiveID: String, relativePath: String) -> String {
+    archiveID + "/" + relativePath
+  }
+
+  /// `context` is authenticated but not stored; `open` must be given the same string.
+  public static func seal(_ plaintext: Data, using key: SymmetricKey, context: String) throws -> Data {
+    let box = try AES.GCM.seal(plaintext, using: key, authenticating: Data(context.utf8))
     var out = Data(capacity: overhead + plaintext.count)
     out.append(magic)
     out.append(contentsOf: box.nonce)
@@ -85,7 +96,7 @@ public enum ArchiveEnvelope {
     return out
   }
 
-  public static func open(_ envelope: Data, using key: SymmetricKey) throws -> Data {
+  public static func open(_ envelope: Data, using key: SymmetricKey, context: String) throws -> Data {
     guard isSealed(envelope) else {
       throw ArchiveEncryptionError.notAnEnvelope
     }
@@ -102,7 +113,7 @@ public enum ArchiveEnvelope {
         ciphertext: bytes[cipherStart..<tagStart],
         tag: bytes[tagStart...]
       )
-      return try AES.GCM.open(box, using: key)
+      return try AES.GCM.open(box, using: key, authenticating: Data(context.utf8))
     } catch {
       throw ArchiveEncryptionError.authenticationFailed
     }
@@ -135,9 +146,6 @@ public enum ArchiveRecordStager {
     if stagingPath == archivesPath || stagingPath.hasPrefix(archivesPath + "/") {
       throw ArchiveEncryptionError.stagingInsideArchives(stagingDir.path)
     }
-    if fileManager.fileExists(atPath: stagingDir.path) {
-      throw ArchiveEncryptionError.stagingExists(stagingDir.path)
-    }
 
     let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
     guard let recoveryData = try? Data(contentsOf: recoveryURL),
@@ -156,14 +164,23 @@ public enum ArchiveRecordStager {
       throw ArchiveEncryptionError.keyUnavailable(String(describing: error))
     }
 
+    // Create the leaf atomically: mkdir(2) fails with EEXIST if another stager
+    // (or a quarantined stage) already owns it, so an existing dir is an error
+    // and only a dir this call created is ever removed on failure.
+    try fileManager.createDirectory(
+      at: stagingDir.deletingLastPathComponent(), withIntermediateDirectories: true
+    )
+    if mkdir(stagingDir.path, 0o700) != 0 {
+      if errno == EEXIST {
+        throw ArchiveEncryptionError.stagingExists(stagingDir.path)
+      }
+      throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: stagingDir.path])
+    }
+
+    let archiveID = archiveDir.lastPathComponent
     do {
-      try fileManager.createDirectory(
-        at: stagingDir,
-        withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700]
-      )
-      try sealTree(from: archiveDir, to: stagingDir, key: key, fileManager: fileManager)
-      try verifyTree(source: archiveDir, staged: stagingDir, key: key, fileManager: fileManager)
+      try sealTree(from: archiveDir, to: stagingDir, archiveID: archiveID, relativePrefix: "", key: key, fileManager: fileManager)
+      try verifyTree(source: archiveDir, staged: stagingDir, archiveID: archiveID, relativePrefix: "", key: key, fileManager: fileManager)
     } catch {
       try? fileManager.removeItem(at: stagingDir)
       throw error
@@ -173,20 +190,27 @@ public enum ArchiveRecordStager {
   private static func sealTree(
     from source: URL,
     to dest: URL,
+    archiveID: String,
+    relativePrefix: String,
     key: SymmetricKey,
     fileManager: FileManager
   ) throws {
     for name in try fileManager.contentsOfDirectory(atPath: source.path).sorted() {
       let src = source.appendingPathComponent(name)
       let dst = dest.appendingPathComponent(name)
+      let rel = relativePrefix + name
       let values = try src.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
       if values.isSymbolicLink == true {
         throw ArchiveEncryptionError.unsupportedEntry(src.path)
       } else if values.isDirectory == true {
         try fileManager.createDirectory(at: dst, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        try sealTree(from: src, to: dst, key: key, fileManager: fileManager)
+        try sealTree(from: src, to: dst, archiveID: archiveID, relativePrefix: rel + "/", key: key, fileManager: fileManager)
       } else if values.isRegularFile == true {
-        let sealed = try ArchiveEnvelope.seal(Data(contentsOf: src), using: key)
+        let sealed = try ArchiveEnvelope.seal(
+          Data(contentsOf: src),
+          using: key,
+          context: ArchiveEnvelope.context(archiveID: archiveID, relativePath: rel)
+        )
         guard fileManager.createFile(atPath: dst.path, contents: sealed, attributes: [.posixPermissions: 0o600]) else {
           throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: dst.path])
         }
@@ -199,6 +223,8 @@ public enum ArchiveRecordStager {
   private static func verifyTree(
     source: URL,
     staged: URL,
+    archiveID: String,
+    relativePrefix: String,
     key: SymmetricKey,
     fileManager: FileManager
   ) throws {
@@ -210,13 +236,18 @@ public enum ArchiveRecordStager {
     for name in sourceNames {
       let src = source.appendingPathComponent(name)
       let dst = staged.appendingPathComponent(name)
+      let rel = relativePrefix + name
       var isDir: ObjCBool = false
       fileManager.fileExists(atPath: src.path, isDirectory: &isDir)
       if isDir.boolValue {
-        try verifyTree(source: src, staged: dst, key: key, fileManager: fileManager)
+        try verifyTree(source: src, staged: dst, archiveID: archiveID, relativePrefix: rel + "/", key: key, fileManager: fileManager)
         continue
       }
-      let opened = try? ArchiveEnvelope.open(Data(contentsOf: dst), using: key)
+      let opened = try? ArchiveEnvelope.open(
+        Data(contentsOf: dst),
+        using: key,
+        context: ArchiveEnvelope.context(archiveID: archiveID, relativePath: rel)
+      )
       guard let opened, opened == (try Data(contentsOf: src)) else {
         throw ArchiveEncryptionError.verificationFailed(src.path)
       }

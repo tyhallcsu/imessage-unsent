@@ -17,6 +17,7 @@ final class ArchiveEncryptionTests: XCTestCase {
   }
 
   private var root: URL!
+  private let ctx = "20260101T000000Z-synthetic/report.txt"
   private let key = SymmetricKey(size: .bits256)
 
   override func setUpWithError() throws {
@@ -33,39 +34,65 @@ final class ArchiveEncryptionTests: XCTestCase {
 
   func testRoundTripSmallAndLarge() throws {
     for payload in [Data(), Data("synthetic".utf8), Data((0..<(3 << 20)).map { UInt8($0 & 0xFF) })] {
-      let sealed = try ArchiveEnvelope.seal(payload, using: key)
+      let sealed = try ArchiveEnvelope.seal(payload, using: key, context: ctx)
       XCTAssertEqual(sealed.prefix(4), Data("IMU1".utf8))
       XCTAssertEqual(sealed.count, payload.count + ArchiveEnvelope.overhead)
-      XCTAssertEqual(try ArchiveEnvelope.open(sealed, using: key), payload)
+      XCTAssertEqual(try ArchiveEnvelope.open(sealed, using: key, context: ctx), payload)
     }
   }
 
   func testFreshNoncePerSeal() throws {
     let payload = Data("same input".utf8)
-    XCTAssertNotEqual(try ArchiveEnvelope.seal(payload, using: key), try ArchiveEnvelope.seal(payload, using: key))
+    XCTAssertNotEqual(try ArchiveEnvelope.seal(payload, using: key, context: ctx), try ArchiveEnvelope.seal(payload, using: key, context: ctx))
   }
 
   func testTamperingAndWrongKeyFailAuthentication() throws {
-    let sealed = try ArchiveEnvelope.seal(Data("synthetic payload".utf8), using: key)
+    let sealed = try ArchiveEnvelope.seal(Data("synthetic payload".utf8), using: key, context: ctx)
     for index in [4, 4 + ArchiveEnvelope.nonceLength, sealed.count - 1] {
       var tampered = sealed
       tampered[index] ^= 0x01
-      XCTAssertThrowsError(try ArchiveEnvelope.open(tampered, using: key)) {
+      XCTAssertThrowsError(try ArchiveEnvelope.open(tampered, using: key, context: ctx)) {
         XCTAssertEqual($0 as? ArchiveEncryptionError, .authenticationFailed)
       }
     }
-    XCTAssertThrowsError(try ArchiveEnvelope.open(sealed, using: SymmetricKey(size: .bits256))) {
+    XCTAssertThrowsError(try ArchiveEnvelope.open(sealed, using: SymmetricKey(size: .bits256), context: ctx)) {
       XCTAssertEqual($0 as? ArchiveEncryptionError, .authenticationFailed)
     }
   }
 
   func testRejectsNonEnvelopeAndTruncatedInput() {
     XCTAssertFalse(ArchiveEnvelope.isSealed(Data(#"{"schema_version":1}"#.utf8)))
-    XCTAssertThrowsError(try ArchiveEnvelope.open(Data("plain".utf8), using: key)) {
+    XCTAssertThrowsError(try ArchiveEnvelope.open(Data("plain".utf8), using: key, context: ctx)) {
       XCTAssertEqual($0 as? ArchiveEncryptionError, .notAnEnvelope)
     }
-    XCTAssertThrowsError(try ArchiveEnvelope.open(Data("IMU1short".utf8), using: key)) {
+    XCTAssertThrowsError(try ArchiveEnvelope.open(Data("IMU1short".utf8), using: key, context: ctx)) {
       XCTAssertEqual($0 as? ArchiveEncryptionError, .truncatedEnvelope)
+    }
+  }
+
+  func testContextBindsCiphertextToItsRecord() throws {
+    let payload = Data("synthetic payload".utf8)
+    let sealed = try ArchiveEnvelope.seal(payload, using: key, context: "archive-a/report.txt")
+    XCTAssertEqual(try ArchiveEnvelope.open(sealed, using: key, context: "archive-a/report.txt"), payload)
+    for other in ["archive-b/report.txt", "archive-a/recovery.json", ""] {
+      XCTAssertThrowsError(try ArchiveEnvelope.open(sealed, using: key, context: other), other) {
+        XCTAssertEqual($0 as? ArchiveEncryptionError, .authenticationFailed)
+      }
+    }
+  }
+
+  func testSwappedStagedFilesFailToOpen() throws {
+    let (archives, archive) = try makeArchive(recovery: recoveryJSON("synthetic text"))
+    let staging = stagingDir(archive)
+    try ArchiveRecordStager.stage(
+      archiveDir: archive, stagingDir: staging, archivesDir: archives, keyProvider: FixedKey(key: key)
+    )
+    let swapped = try Data(contentsOf: staging.appendingPathComponent("report.txt"))
+    XCTAssertThrowsError(try ArchiveEnvelope.open(
+      swapped, using: key,
+      context: ArchiveEnvelope.context(archiveID: archive.lastPathComponent, relativePath: "manifest.json")
+    )) {
+      XCTAssertEqual($0 as? ArchiveEncryptionError, .authenticationFailed)
     }
   }
 
@@ -112,7 +139,10 @@ final class ArchiveEncryptionTests: XCTestCase {
       let original = try Data(contentsOf: archive.appendingPathComponent(rel))
       XCTAssertTrue(ArchiveEnvelope.isSealed(staged), rel)
       XCTAssertNil(staged.range(of: original), "\(rel) must not appear in plaintext")
-      XCTAssertEqual(try ArchiveEnvelope.open(staged, using: key), original, rel)
+      XCTAssertEqual(try ArchiveEnvelope.open(
+        staged, using: key,
+        context: ArchiveEnvelope.context(archiveID: archive.lastPathComponent, relativePath: rel)
+      ), original, rel)
       let mode = try FileManager.default.attributesOfItem(
         atPath: staging.appendingPathComponent(rel).path
       )[.posixPermissions] as? Int
@@ -194,5 +224,59 @@ final class ArchiveEncryptionTests: XCTestCase {
       }
     }
     XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path), "a failed stage must not linger")
+  }
+
+  func testExistingStageIsRefusedAndLeftUntouched() throws {
+    let (archives, archive) = try makeArchive(recovery: recoveryJSON("synthetic text"))
+    let staging = stagingDir(archive)
+    try ArchiveRecordStager.stage(
+      archiveDir: archive, stagingDir: staging, archivesDir: archives, keyProvider: FixedKey(key: key)
+    )
+    let before = try Data(contentsOf: staging.appendingPathComponent("report.txt"))
+
+    // A second stager on the same staging/<id> must fail and must not remove the first stage.
+    XCTAssertThrowsError(try ArchiveRecordStager.stage(
+      archiveDir: archive, stagingDir: staging, archivesDir: archives, keyProvider: FixedKey(key: key)
+    )) {
+      XCTAssertEqual($0 as? ArchiveEncryptionError, .stagingExists(staging.path))
+    }
+    XCTAssertEqual(try Data(contentsOf: staging.appendingPathComponent("report.txt")), before)
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: staging.path).sorted(),
+      ["manifest.json", "recovery.json", "report.txt"]
+    )
+  }
+
+  func testConcurrentStagersOnlyOneWinsAndWinnerSurvives() throws {
+    let (archives, archive) = try makeArchive(recovery: recoveryJSON("synthetic text"))
+    let staging = stagingDir(archive)
+    let provider = FixedKey(key: key)
+    let lock = NSLock()
+    var successes = 0
+    var exists = 0
+    DispatchQueue.concurrentPerform(iterations: 8) { _ in
+      do {
+        try ArchiveRecordStager.stage(
+          archiveDir: archive, stagingDir: staging, archivesDir: archives, keyProvider: provider
+        )
+        lock.lock(); successes += 1; lock.unlock()
+      } catch ArchiveEncryptionError.stagingExists {
+        lock.lock(); exists += 1; lock.unlock()
+      } catch {
+        XCTFail("unexpected error \(error)")
+      }
+    }
+    XCTAssertEqual(successes, 1)
+    XCTAssertEqual(exists, 7)
+    for rel in ["manifest.json", "recovery.json", "report.txt"] {
+      let staged = try Data(contentsOf: staging.appendingPathComponent(rel))
+      XCTAssertEqual(
+        try ArchiveEnvelope.open(
+          staged, using: key,
+          context: ArchiveEnvelope.context(archiveID: archive.lastPathComponent, relativePath: rel)
+        ),
+        try Data(contentsOf: archive.appendingPathComponent(rel))
+      )
+    }
   }
 }
