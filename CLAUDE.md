@@ -55,6 +55,10 @@ make daemon-uninstall
 
 # Headless health probe (subset of the GUI's App Doctor)
 make doctor
+
+# Local mirror of CI (shellcheck, ruff, fixture determinism, pytest, bats, README links;
+# skips actionlint + Swift suites)
+make ci-local
 ```
 
 `xcode-select -p` must point at `/Applications/Xcode.app/Contents/Developer`. If it's `/Library/Developer/CommandLineTools`, swift tests fail with `no such module 'XCTest'`. Pass `DEVELOPER_DIR=` to override per-command without touching the system selector.
@@ -70,6 +74,7 @@ make doctor
 - **`RecoveryNotifier` used to crash the daemon with an uncaught NSException (issue #65) — this is now FIXED** (PR #70 gates on `getNotificationSettings`; PR #87 skips `UNUserNotificationCenter` entirely from non-bundled binaries via a `Bundle.main.bundleIdentifier` guard). The daemon deliberately never posts native notifications now; the GUI owns notification delivery (#94). Don't reintroduce a `UNUserNotificationCenter.current()` call on the daemon's non-bundled path.
 - **Two bundle IDs, two notification grants.** The GUI and the daemon are separate processes with separate TCC entries. PR #62 wired the GUI's "Enable notifications" button. The daemon's authorization is independent — which is why the daemon defers all native notifications to the GUI rather than posting them itself.
 - **Archive sizes are logical, not physical.** The daemon snapshots `chat.db` with `clonefile(2)` (`ArchiveCloner.swift`), so archives share blocks with the live database. `du`, the History "Disk" number and compact's `bytes_reclaimed` all report logical size and overstate what deleting archives frees (one measurement: `du` 8.6 GB, actually freed 2.56 GB). Measure real reclaimed space with `df` before and after, and label any GUI size surface "up to" / logical. See `docs/disk-usage.md` (#190).
+- **`overflow_unfollowed` is a failure category, not a decoder bug.** A message over ~4 KB spills onto SQLite overflow pages (#217); the scanner follows the chain through the WAL and the archived snapshot. If a chain page is gone everywhere, the row is found but its text can't be completed and recovery reports `failure_category = "overflow_unfollowed"` (not `wal_checkpointed`). See README Limitations.
 - **Tests use `/Users/example` and `/Users/test` as synthetic stand-ins.** Do not replace with real paths in tests, even your own — those strings are checked in `tests/bats/`.
 
 ## Where to look
@@ -103,21 +108,24 @@ gui/Sources/IMUMenuBar/Views/SettingsWindow.swift       # Settings UI
 
 ## Currently in flight
 
-Always `gh pr list --state open` for the live state. As of 2026-07-20, the v0.5
-code cycle is merged (check `gh release list` for the current stable tag; app is
-`iMessage Unsent.app`, bundle `com.imessage-unsent.app`). The 2026-07 v0.5 cycle closed the FABLE5 review's
-remaining Mediums plus a fresh three-domain audit (see
-`docs/V0.5-AUDIT-REPORT.md` and `docs/handoffs/V0.5-CYCLE-HANDOFF.md`).
+Always `gh pr list --state open` for the live state. As of 2026-12-28 the latest
+release is **v0.6.4** (2026-12-11; check `gh release list`): overflow-chain recovery of
+long messages (#217), archive byte/age caps (#215), Doctor disk checks (#214), one
+archive per recovered unsend (#211), df-not-du disk docs (#212). The app is
+`iMessage Unsent.app`, bundle `com.imessage-unsent.app`.
+
+Recently closed: #108 and #109 (daemon-death cluster), #127 (actionlint in CI), #172,
+#174, and #22 (legal doc is `docs/legal-and-ethics.md`). `scripts/ci_local.sh` (#223)
+runs the CI checks locally.
 
 Open issues to watch:
-- **#127** — add actionlint (and consider zizmor) to CI.
-- **#174** — daemon log records real handles in cleartext, unrotated (was D-7).
-- **#25** — per-archive encryption. Scope was rewritten 2026-08-04 after a design
-  review; the original spec should not be built. Blocked on a keychain/packaging
-  decision (bundle vs file-based ACL).
-- **#16 / #15** — Restore mode research (write to chat.db). `ethics-review-required`,
+- **#25** — per-archive encryption. First slice (IMU1 envelope + verified staging,
+  `ef89f73`) is merged but **not wired in**; the keychain backend (bundle vs file-based
+  ACL) is still undecided. The original spec should not be built.
+- **#16 / #15 / #88** — Restore mode research (write to chat.db). `ethics-review-required`,
   feature-flagged off; needs consent-flow UI before unflagging.
 - **#26** — Roadmap (pinned). Phase ordering and milestone dependencies live here.
+- **#192** — WhatsApp "Delete for everyone" research.
 
 ## Etiquette for the next agent
 
@@ -125,4 +133,4 @@ Open issues to watch:
 - Run `make rc-smoke VERSION=v0.0.0-smoke` locally before pushing — same checks CI runs, ~30 s on a warm cache.
 - If you add a new daemon-side recovery vector, also update `docs/recovery-vectors.md` with its failure modes. We disclose limitations honestly; the README has a "Limitations" section and the per-vector doc has a failure-mode table.
 - If you find a real legal name, work email, or other PII anywhere in the tree, **stop and surface it before committing.** History was rewritten once; we'd rather not do it twice.
-- The highest-leverage open reliability work is the daemon-death cluster from the 2026-07 review: the `ArchivePipeline` subprocess pipe-deadlock + missing timeout (#108) and the corrupt-`state.json` crash loop (#109). See `docs/FABLE5-ULTRACODE-REVIEW.md` §6.
+- Historical context: the 2026-07 review (`docs/FABLE5-ULTRACODE-REVIEW.md` §6) drove the daemon-death fixes (#108, #109), both now closed. Run `make ci-local` before pushing, in addition to `make rc-smoke`.
