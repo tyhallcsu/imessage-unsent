@@ -48,11 +48,13 @@ def checksum_endian(wal):
 # versions — verified byte-identical between 3.41.2 and 3.53.3. The field is
 # informational; SQLite does not validate it against the running library.
 #
-# `version_valid_for` (offset 92) is deliberately left alone: it tracks the
-# change counter rather than the library, and has been stable across every
-# version observed. Pinning only what actually drifts keeps the fixture honest.
+# The file change counter (offset 24) and `version_valid_for` (offset 92) are
+# pinned too, but only inside the WAL's page-1 images; see
+# normalize_wal_page_one_frames() for why they drift there.
 FIXTURE_SQLITE_VERSION = 3_051_000
 SQLITE_VERSION_OFFSET = 96
+CHANGE_COUNTER_OFFSET = 24
+VERSION_VALID_FOR_OFFSET = 92
 
 
 def normalize_sqlite_header(db_path):
@@ -62,17 +64,30 @@ def normalize_sqlite_header(db_path):
         handle.write(struct.pack(">I", FIXTURE_SQLITE_VERSION))
 
 
-def normalize_wal_page_one_frames(wal_path):
-    """Freeze the version stamp in every page-1 image inside the WAL.
+def normalize_wal_page_one_frames(wal_path, db_path):
+    """Freeze the version stamp and change counter in every WAL page-1 image.
 
     Page 1 carries the 100-byte database header, and the fixture's WAL holds
     five separate copies of it. Normalizing only chat.db would leave those
     copies drifting. Must run BEFORE normalize_wal(), which recomputes the
     frame checksums this invalidates.
+
+    In WAL mode SQLite writes each page-1 frame with change counter and
+    `version_valid_for` set to its cached copy of the counter plus one. That
+    cached copy only refreshes when the pager drops its page cache and re-reads
+    page 1, which happens or not depending on timing: an idle machine keeps the
+    cache and writes 2 into every frame, a loaded one writes 2, 3, 4, ... into
+    some of them. Pinning every frame to the idle-machine value (the counter in
+    chat.db's own header plus one) keeps the bytes stable. Both fields get the
+    same value so SQLite still treats the version stamp as current.
     """
     wal = bytearray(wal_path.read_bytes())
     if len(wal) < 32:
         return
+
+    db_header = db_path.read_bytes()[:100]
+    counter = struct.unpack(">I", db_header[CHANGE_COUNTER_OFFSET : CHANGE_COUNTER_OFFSET + 4])[0]
+    frame_counter = struct.pack(">I", (counter + 1) & 0xFFFFFFFF)
 
     page_size = struct.unpack(">I", wal[8:12])[0]
     frame_size = 24 + page_size
@@ -83,8 +98,11 @@ def normalize_wal_page_one_frames(wal_path):
         page_number = struct.unpack(">I", wal[offset : offset + 4])[0]
         if page_number != 1:
             continue
-        stamp_at = offset + 24 + SQLITE_VERSION_OFFSET
+        page_at = offset + 24
+        stamp_at = page_at + SQLITE_VERSION_OFFSET
         wal[stamp_at : stamp_at + 4] = struct.pack(">I", FIXTURE_SQLITE_VERSION)
+        for field in (CHANGE_COUNTER_OFFSET, VERSION_VALID_FOR_OFFSET):
+            wal[page_at + field : page_at + field + 4] = frame_counter
 
     wal_path.write_bytes(wal)
 
@@ -442,7 +460,7 @@ writer.commit()
 build_iphone_backup_fixture(out_dir, handle, guid, fixture_text, sent_at)
 normalize_sqlite_header(db_path)
 # Order matters: patch the page-1 images first, then recompute WAL checksums.
-normalize_wal_page_one_frames(Path(f"{db_path}-wal"))
+normalize_wal_page_one_frames(Path(f"{db_path}-wal"), db_path)
 normalize_wal(Path(f"{db_path}-wal"))
 print(f"fixture_text={fixture_text}", flush=True)
 print(f"edit_v1={edit_v1_text}", flush=True)

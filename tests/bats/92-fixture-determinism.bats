@@ -80,14 +80,26 @@ wal = (out / "chat.db-wal").read_bytes()
 page_size = struct.unpack(">I", wal[8:12])[0]
 frame_size = 24 + page_size
 page_one_frames = 0
+# SQLite writes a timing-dependent change counter (offset 24) and
+# version-valid-for (offset 92) into page-1 frames, so the builder pins both to
+# chat.db's counter + 1. Checking it here catches a regression even on an idle
+# machine, where the drift itself rarely shows up.
+db_counter = struct.unpack(">I", (out / "chat.db").read_bytes()[24:28])[0]
 for offset in range(32, len(wal), frame_size):
     if struct.unpack(">I", wal[offset:offset + 4])[0] != 1:
         continue
     page_one_frames += 1
-    stamp_at = offset + 24 + 96
-    stamp = struct.unpack(">I", wal[stamp_at:stamp_at + 4])[0]
+    page_at = offset + 24
+    stamp = struct.unpack(">I", wal[page_at + 96:page_at + 100])[0]
     if stamp != expected:
         raise SystemExit(f"WAL frame at {offset}: stamp {stamp} != pinned {expected}")
+    counter = struct.unpack(">I", wal[page_at + 24:page_at + 28])[0]
+    valid_for = struct.unpack(">I", wal[page_at + 92:page_at + 96])[0]
+    if counter != db_counter + 1 or valid_for != counter:
+        raise SystemExit(
+            f"WAL frame at {offset}: change counter {counter} / version-valid-for "
+            f"{valid_for} != pinned {db_counter + 1}"
+        )
 
 if page_one_frames == 0:
     raise SystemExit("expected the fixture WAL to contain page-1 frames")
