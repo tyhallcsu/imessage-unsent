@@ -295,6 +295,97 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     XCTAssertEqual(try archiveDirectories().count, 1)
   }
 
+  /// Compact must hold the archive's recovery lock while it runs, so a
+  /// control-socket rerun cannot start on a directory being emptied.
+  func testAutoCompactHoldsTheRecoveryLockWhileItRuns() throws {
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-autocompact-lock")
+    let detector = try fixture.makeDetector()
+    var heldDuringCompact: Bool?
+    let processor = makeProcessor(
+      detector: detector,
+      script: try makeRecoveredScript(),
+      compactRecovered: { dir in
+        heldDuringCompact = ArchiveRecoveryLocks.shared.isLocked(dir)
+        return try ArchiveCompactor.compact(archiveDir: dir, force: false)
+      }
+    )
+
+    let outcomes = try runDetectCycle(detector: detector, processor: processor)
+
+    guard case let .recovered(archiveDir) = outcomes.first else {
+      return XCTFail("expected recovered, got \(outcomes)")
+    }
+    XCTAssertEqual(heldDuringCompact, true, "compact ran without holding the recovery lock")
+    XCTAssertFalse(ArchiveRecoveryLocks.shared.isLocked(archiveDir), "lock released after compact")
+  }
+
+  /// A recovery already holding the lock: compact is skipped, nothing is removed.
+  func testAutoCompactSkipsAnArchiveARerunHolds() throws {
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-autocompact-busy")
+    let detector = try fixture.makeDetector()
+    var logged: [String] = []
+    var compactRan = false
+    let processor = makeProcessor(
+      detector: detector,
+      script: try makeRecoveredScript(),
+      compactRecovered: { dir in
+        compactRan = true
+        return try ArchiveCompactor.compact(archiveDir: dir, force: false)
+      },
+      log: { message in
+        logged.append(message)
+        // A rerun takes the lock the moment archive() releases it.
+        if message.hasPrefix("recovery complete"), let dir = try? self.archiveDirectories().first {
+          XCTAssertTrue(ArchiveRecoveryLocks.shared.tryLock(dir))
+        }
+      }
+    )
+    defer {
+      for dir in (try? archiveDirectories()) ?? [] {
+        ArchiveRecoveryLocks.shared.unlock(dir)
+      }
+    }
+
+    let outcomes = try runDetectCycle(detector: detector, processor: processor)
+
+    guard case let .recovered(archiveDir) = outcomes.first else {
+      return XCTFail("expected recovered, got \(outcomes)")
+    }
+    XCTAssertFalse(compactRan)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("chat.db").path))
+    XCTAssertTrue(logged.contains { $0.contains("reason=rerun_in_progress") }, "\(logged)")
+  }
+
+  /// Slim must hold the archive's recovery lock while it removes chat.db.
+  func testSlimHoldsTheRecoveryLockWhileItRuns() throws {
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-slim-lock")
+    let detector = try fixture.makeDetector()
+    let script = try makeScript(
+      "recover-checkpointed.sh",
+      body: """
+      #!/usr/bin/env bash
+      echo '{"schema_version":1,"recovered":{"text_b64":null,"failure_category":"wal_checkpointed"}}'
+      exit 0
+      """
+    )
+    var heldWhenSlimmed: Bool?
+    let processor = makeProcessor(detector: detector, script: script, log: { message in
+      // Logged right after ArchiveCompactor.slim returns, still inside the slim.
+      if message.hasPrefix("slimmed archive"), let dir = try? self.archiveDirectories().first {
+        heldWhenSlimmed = ArchiveRecoveryLocks.shared.isLocked(dir)
+      }
+    })
+
+    let outcomes = try runDetectCycle(detector: detector, processor: processor)
+
+    guard case let .terminal(archiveDir, slimmed) = outcomes.first else {
+      return XCTFail("expected terminal, got \(outcomes)")
+    }
+    XCTAssertTrue(slimmed)
+    XCTAssertEqual(heldWhenSlimmed, true, "slim ran without holding the recovery lock")
+    XCTAssertFalse(ArchiveRecoveryLocks.shared.isLocked(archiveDir), "lock released after slim")
+  }
+
   func testRecoveredArchiveIsNotReusedByALaterAttempt() throws {
     let pipeline = ArchivePipeline(
       liveMessagesDir: try makeLiveDir(),

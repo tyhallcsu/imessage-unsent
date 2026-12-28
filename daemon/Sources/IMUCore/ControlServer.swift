@@ -401,16 +401,28 @@ public final class ControlServer {
     case let .success(resolved):
       (id, target) = resolved
     }
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else {
-      return makeError(code: "not_found", message: "archive not found")
+    // Held for the whole delete, so a rerun cannot start on a half-removed dir.
+    return withArchiveLock(target) {
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else {
+        return makeError(code: "not_found", message: "archive not found")
+      }
+      do {
+        try FileManager.default.removeItem(at: target)
+      } catch {
+        return makeError(code: "internal_error", message: "delete failed: \(error.localizedDescription)")
+      }
+      return encodeJSON(["ok": true, "deleted": id])
     }
-    do {
-      try FileManager.default.removeItem(at: target)
-    } catch {
-      return makeError(code: "internal_error", message: "delete failed: \(error.localizedDescription)")
-    }
-    return encodeJSON(["ok": true, "deleted": id])
+  }
+
+  /// Runs `body` holding the archive's recovery lock (the one `rerun` takes),
+  /// or answers `busy` if a recovery holds it. `archiveTarget` only checks the
+  /// lock; a mutating op must hold it until it is done.
+  private func withArchiveLock(_ target: URL, _ body: () -> Data) -> Data {
+    let locks = archivePipeline?.recoveryLocks ?? ArchiveRecoveryLocks.shared
+    return locks.withLockIfFree(target, body)
+      ?? makeError(code: "busy", message: "a recovery is running for this archive")
   }
 
   /// `force` reaches `ArchiveCompactor.compact(archiveDir:force:)` unchanged:
@@ -426,6 +438,12 @@ public final class ControlServer {
     case let .success(resolved):
       (id, target) = resolved
     }
+    // Held for the whole compact: a rerun that started mid-way would run
+    // recover.sh on a directory being emptied and overwrite its manifest write.
+    return withArchiveLock(target) { compactLocked(id: id, target: target, force: force) }
+  }
+
+  private func compactLocked(id: String, target: URL, force: Bool) -> Data {
     do {
       let result = try ArchiveCompactor.compact(archiveDir: target, force: force)
       logger?("compact ok id=\(id) force=\(force) bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)")

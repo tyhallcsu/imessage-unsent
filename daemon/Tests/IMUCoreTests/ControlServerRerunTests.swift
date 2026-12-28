@@ -496,3 +496,46 @@ extension ControlServerRerunTests {
     )
   }
 }
+
+// MARK: - A delete already in flight must not interleave with a rerun
+
+extension ControlServerRerunTests {
+  /// `delete` must hold the per-archive lock for its whole run: a rerun that
+  /// arrives mid-delete is refused (`busy`, or `not_found` once it is gone),
+  /// never run against a half-removed directory.
+  func testRerunDuringInFlightDeleteIsRefused() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed")
+    try Data(repeating: 0, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db"))
+    try Data(repeating: 1, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db-wal"))
+    let history = archiveDir.appendingPathComponent("wal-history", isDirectory: true)
+    try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true)
+    let fileCount = 10_000
+    for index in 0..<fileCount {
+      FileManager.default.createFile(atPath: history.appendingPathComponent("w\(index)").path, contents: Data([1]))
+    }
+    let argsFile = workDir.appendingPathComponent("args.txt")
+    try startServer(recoverScript: fakeRecoverScript(argsFile: argsFile, category: "overflow_unfollowed"))
+
+    var deleteResponse: [String: Any]?
+    let deleteDone = expectation(description: "delete returns")
+    DispatchQueue.global().async {
+      deleteResponse = try? self.roundTrip(#"{"op":"delete","id":"\#(self.archiveId)"}"#, timeout: 120)
+      deleteDone.fulfill()
+    }
+    let deadline = Date().addingTimeInterval(60)
+    while Date() < deadline {
+      let historyCount = (try? FileManager.default.contentsOfDirectory(atPath: history.path).count) ?? 0
+      if historyCount < fileCount { break }
+      usleep(1_000)
+    }
+
+    let rerun = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#, timeout: 60)
+    wait(for: [deleteDone], timeout: 120)
+    XCTAssertEqual(deleteResponse?["ok"] as? Bool, true, "\(String(describing: deleteResponse))")
+
+    let code = (rerun["error"] as? [String: Any])?["code"] as? String
+    XCTAssertTrue(code == "busy" || code == "not_found", "rerun ran during a delete: \(rerun)")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: argsFile.path), "recover.sh must not run")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: archiveDir.path), "rerun resurrected the archive")
+  }
+}

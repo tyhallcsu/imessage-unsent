@@ -6,7 +6,8 @@ import Foundation
 /// first attempt's directory) and the control socket's `rerun` op. Both rewrite
 /// recovery.json, report.txt and manifest.json, so overlapping runs would leave
 /// a mix of both. `rerun` refuses when the lock is held; the pipeline waits for
-/// it, since dropping a live retraction is worse than a short delay.
+/// it, since dropping a live retraction is worse than a short delay. Compact,
+/// delete, slim and prune take it too, for as long as they touch the archive.
 ///
 /// Keyed on the standardized path, so two archives with the same directory name
 /// under different roots (tests) never collide.
@@ -44,8 +45,32 @@ public final class ArchiveRecoveryLocks {
     held.insert(key)
   }
 
-  public func unlock(_ archiveDir: URL) {
+  /// Runs `body` holding the lock, or returns nil without running it when
+  /// another holder has it. Anything that mutates an archive (compact, delete,
+  /// slim, prune) holds the lock for its whole run this way: checking
+  /// `isLocked` first and then acting lets a rerun start in between.
+  ///
+  /// The key is computed once: `standardizedFileURL` drops a `/private` prefix
+  /// only while the path exists, so re-deriving it after `body` deleted the
+  /// archive would release a different key and leak the lock.
+  public func withLockIfFree<T>(_ archiveDir: URL, _ body: () throws -> T) rethrows -> T? {
     let key = Self.key(archiveDir)
+    condition.lock()
+    guard !held.contains(key) else {
+      condition.unlock()
+      return nil
+    }
+    held.insert(key)
+    condition.unlock()
+    defer { unlock(key: key) }
+    return try body()
+  }
+
+  public func unlock(_ archiveDir: URL) {
+    unlock(key: Self.key(archiveDir))
+  }
+
+  private func unlock(key: String) {
     condition.lock()
     held.remove(key)
     condition.broadcast()

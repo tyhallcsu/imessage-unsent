@@ -456,16 +456,22 @@ public struct ArchivePipeline {
     func isBusy(_ url: URL) -> Bool {
       url.lastPathComponent != protectingName && recoveryLocks.isLocked(url)
     }
+    // Removes `url` holding its recovery lock, so a rerun cannot start on it
+    // mid-removal; false (nothing removed) when a rerun already holds it.
+    func removeUnlessBusy(_ url: URL) throws -> Bool {
+      try recoveryLocks.withLockIfFree(url) { try fileManager.removeItem(at: url) } != nil
+    }
     if retentionLimit >= 0 {
       // `protecting` survives the count cap too: the caller still returns and
       // may compact it.
+      var removedNames = Set<String>()
       for url in archiveURLs.dropFirst(retentionLimit)
       where url.lastPathComponent != protectingName && !isBusy(url) {
-        try fileManager.removeItem(at: url)
+        if try removeUnlessBusy(url) {
+          removedNames.insert(url.lastPathComponent)
+        }
       }
-      archiveURLs = archiveURLs.enumerated()
-        .filter { $0.offset < retentionLimit || $0.element.lastPathComponent == protectingName || isBusy($0.element) }
-        .map(\.element)
+      archiveURLs = archiveURLs.filter { !removedNames.contains($0.lastPathComponent) }
     }
 
     let protectedNames = Set([archiveURLs.first?.lastPathComponent, protectingName].compactMap { $0 })
@@ -477,11 +483,10 @@ public struct ArchivePipeline {
       let cutoff = now().addingTimeInterval(-TimeInterval(maxArchiveAgeDays) * 86_400)
       var kept: [URL] = []
       for url in archiveURLs {
-        if !isProtected(url), let created = archiveDate(of: url), created < cutoff {
-          try fileManager.removeItem(at: url)
-        } else {
-          kept.append(url)
+        if !isProtected(url), let created = archiveDate(of: url), created < cutoff, try removeUnlessBusy(url) {
+          continue
         }
+        kept.append(url)
       }
       archiveURLs = kept
     }
@@ -506,8 +511,8 @@ public struct ArchivePipeline {
         while total > maxArchiveBytes, index >= 0 {
           let url = archiveURLs[index]
           if !isProtected(url), !removed.contains(index),
-             !clonesOnly || sizes[index] >= Self.fullCloneMinBytes {
-            try fileManager.removeItem(at: url)
+             !clonesOnly || sizes[index] >= Self.fullCloneMinBytes,
+             try removeUnlessBusy(url) {
             total -= sizes[index]
             removed.insert(index)
           }
