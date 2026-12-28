@@ -435,3 +435,64 @@ final class ArchiveRecoveryLocksTests: XCTestCase {
     XCTAssertFalse(locks.isLocked(dir))
   }
 }
+
+// MARK: - Review: a compact already in flight must not interleave with a rerun
+
+extension ControlServerRerunTests {
+  /// `compact` only CHECKS the per-archive lock, it never takes it. A rerun that
+  /// arrives while a compact is still deleting files runs recover.sh against a
+  /// directory being emptied, then rewrites manifest.json from the copy it read
+  /// before the compact finished, erasing `compaction_state: "compacted"` on an
+  /// archive whose chat.db, chat.db-wal and wal-history are gone.
+  func testRerunDuringInFlightCompactDoesNotClobberCompactionState() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed")
+    try Data(repeating: 0, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db"))
+    try Data(repeating: 1, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db-wal"))
+    // A large wal-history keeps the compact busy long enough to land a rerun.
+    let history = archiveDir.appendingPathComponent("wal-history", isDirectory: true)
+    try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true)
+    let fileCount = 10_000
+    for index in 0..<fileCount {
+      FileManager.default.createFile(atPath: history.appendingPathComponent("w\(index)").path, contents: Data([1]))
+    }
+    let script = try makeExecutableScript(name: "slow-fake.sh", body: """
+    #!/bin/bash
+    sleep 3
+    echo '{"schema_version":1,"recovered":{"text_b64":null,"failure_category":"overflow_unfollowed"}}'
+    """)
+    try startServer(recoverScript: script)
+
+    var compactResponse: [String: Any]?
+    let compactDone = expectation(description: "compact returns")
+    DispatchQueue.global().async {
+      compactResponse = try? self.roundTrip(#"{"op":"compact","id":"\#(self.archiveId)","force":true}"#, timeout: 120)
+      compactDone.fulfill()
+    }
+    // Wait until the compact is visibly deleting files.
+    let deadline = Date().addingTimeInterval(60)
+    while Date() < deadline {
+      let walGone = !FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("chat.db-wal").path)
+      let historyCount = (try? FileManager.default.contentsOfDirectory(atPath: history.path).count) ?? 0
+      if walGone || historyCount < fileCount { break }
+      usleep(1_000)
+    }
+
+    let rerun = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#, timeout: 60)
+    wait(for: [compactDone], timeout: 120)
+    XCTAssertEqual(compactResponse?["ok"] as? Bool, true, "\(String(describing: compactResponse))")
+
+    // Whichever finishes last, the two writers interleaved: either the rerun
+    // wiped compaction_state, or the compact put back the stale recovery block.
+    // A rerun that ran must leave a manifest that is both compacted and
+    // carries this run's diagnosis; a refused rerun leaves nothing to check.
+    guard rerun["ok"] as? Bool == true else { return }
+    let manifest = try readJSON(archiveDir.appendingPathComponent("manifest.json"))
+    let recovery = manifest["recovery"] as? [String: Any]
+    XCTAssertEqual(manifest["compaction_state"] as? String, "compacted", "rerun response: \(rerun)")
+    XCTAssertEqual(
+      recovery?["failure_category"] as? String,
+      "overflow_unfollowed",
+      "manifest disagrees with the rerun that ran during the compact (response \(rerun))"
+    )
+  }
+}
