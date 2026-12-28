@@ -89,7 +89,8 @@ final class WatcherDaemon {
       maxArchiveBytes: config.archiveMaxBytes,
       maxArchiveAgeDays: config.archiveMaxAgeDays,
       walSnapshotter: snapshotter,
-      minFreeDiskBytes: Int64(config.minFreeDiskGB) * 1_000_000_000
+      minFreeDiskBytes: Int64(config.minFreeDiskGB) * 1_000_000_000,
+      log: { [weak self] message in self?.log(message) }
     )
 
     statusBoard.recordStart()

@@ -91,17 +91,29 @@ After every archive the daemon prunes the `archives/` folder in three passes:
 1. **Count.** Archives beyond `archive_retention` (default 25), oldest first,
    are deleted.
 2. **Age.** Archives taken more than `archive_max_age_days` ago (default 30) are
-   deleted. Age comes from the timestamp in the directory name. `0` turns the
-   age cap off.
+   deleted, except archives holding recovered text: those may be the only copy
+   of it, so they are kept and only their `chat.db` / `chat.db-shm` clone (if
+   any) is dropped. Age comes from the timestamp in the directory name. `0`
+   turns the age cap off.
 3. **Bytes.** While the archives together occupy more than `archive_max_bytes`
    (default 5 GiB, `5368709120`), archives still holding a full `chat.db` clone
-   (64 MiB or more) are deleted oldest first; only if that is not enough are
-   the small, compacted ones deleted, again oldest first, and only when deleting
-   them can bring the total under the cap. If the protected archives alone are
-   over it, the compacted ones are all kept. `0` turns the byte cap off.
+   (64 MiB or more) are handled oldest first. An archive holding recovered text,
+   or a failed one that may still be retried, is never deleted: only its
+   `chat.db` and `chat.db-shm` are dropped (`chat.db-wal`, `wal-history/` and
+   the reports stay). Any other clone is deleted. Only if that is not enough
+   are the small archives without recovered text deleted, again oldest first,
+   and only when deleting them can bring the total under the cap. `0` turns the
+   byte cap off.
 
 The archive the daemon has just written is never removed by any pass, and the
-newest archive is never removed by the age or byte caps.
+newest archive is never removed by the age or byte caps. Neither cap ever
+deletes recovered text, so the folder can stay over `archive_max_bytes` when
+the recovered archives alone exceed it. The count cap (`archive_retention`)
+still deletes the oldest archives, recovered or not.
+
+Pruning is best effort: if an archive cannot be removed (for example it was
+deleted from the menu bar app at the same moment), the daemon logs it and moves
+on; it never fails the recovery that triggered the prune.
 
 The byte cap counts **allocated** blocks (`st_blocks`), not logical file size.
 A compacted archive counts for its few KB and holds the only copy of its
@@ -164,8 +176,8 @@ Restart the daemon after hand edits.
 | `keep_failed_snapshots` | `false` | Keep the `chat.db`/`-shm` copies of events that finally failed. |
 | `auto_compact_recovered` | `true` | Compact an archive once its text is recovered (keeps only the manifest, `recovery.json`, `recovery.stderr.txt` and `report.txt`). `false` keeps the full archive. |
 | `min_free_disk_gb` | `5` | Skip the `chat.db` clone when free space is below this many GB. |
-| `archive_max_bytes` | `5368709120` (5 GiB) | Delete the oldest archives while all archives together occupy more than this many allocated bytes. `0` disables. |
-| `archive_max_age_days` | `30` | Delete archives taken more than this many days ago. `0` disables. |
+| `archive_max_bytes` | `5368709120` (5 GiB) | Delete the oldest archives while all archives together occupy more than this many allocated bytes. Archives holding recovered text, and failed ones still due a retry, only lose their `chat.db` clone. `0` disables. |
+| `archive_max_age_days` | `30` | Delete archives taken more than this many days ago. Archives holding recovered text are kept (only their `chat.db` clone is dropped). `0` disables. |
 
 ## Troubleshooting: "my disk filled up"
 
