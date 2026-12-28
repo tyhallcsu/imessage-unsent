@@ -78,6 +78,15 @@ public struct ArchivePipeline {
   /// unknown answer never skips the snapshot). Injectable for tests.
   public let freeSpaceProbe: (URL) -> Int64?
 
+  /// Pruning diagnostics (best-effort removal failures). Never given handles or
+  /// message text, only archive directory names and error codes.
+  public let log: (String) -> Void
+
+  /// Whether the detector still owes `guid` a retry (a live attempt count).
+  /// `nil` when unknown: then only the manifest (`retired`, a terminal
+  /// diagnosis) can show that an unrecovered archive is final.
+  public let retryPending: ((String) -> Bool)?
+
   private let fileManager: FileManager
 
   public static let defaultMinFreeDiskBytes: Int64 = 5 * 1_000_000_000
@@ -97,7 +106,9 @@ public struct ArchivePipeline {
     walSnapshotter: WALSnapshotter? = nil,
     minFreeDiskBytes: Int64 = ArchivePipeline.defaultMinFreeDiskBytes,
     freeSpaceProbe: @escaping (URL) -> Int64? = ArchivePipeline.volumeAvailableCapacity,
-    fileManager: FileManager = .default
+    fileManager: FileManager = .default,
+    log: @escaping (String) -> Void = { _ in },
+    retryPending: ((String) -> Bool)? = nil
   ) {
     self.liveMessagesDir = liveMessagesDir
     self.archivesDir = archivesDir
@@ -114,6 +125,8 @@ public struct ArchivePipeline {
     self.minFreeDiskBytes = minFreeDiskBytes
     self.freeSpaceProbe = freeSpaceProbe
     self.fileManager = fileManager
+    self.log = log
+    self.retryPending = retryPending
   }
 
   public static func volumeAvailableCapacity(for url: URL) -> Int64? {
@@ -165,7 +178,14 @@ public struct ArchivePipeline {
     let recovery = runRecovery(event: event, archiveDir: archiveDir, walOnly: lowDisk)
     manifest.recovery = recovery.manifest
     try writeManifest(manifest, to: archiveDir)
-    try pruneArchives(protecting: archiveDir)
+    // Best effort: recovery has run and its result is on disk, so a pruning
+    // failure (e.g. the GUI deleted an archive mid-prune) must not turn a
+    // recovered message into a failed one.
+    do {
+      try pruneArchives(protecting: archiveDir)
+    } catch {
+      log("prune failed error=\(Self.describe(error))")
+    }
 
     return RecoveryComplete(
       archiveDir: archiveDir,
@@ -215,15 +235,37 @@ public struct ArchivePipeline {
       else {
         continue
       }
-      if manifest.recovery?.recovered == true {
-        return (url, manifest, true)
-      }
-      let recoveryURL = url.appendingPathComponent("recovery.json", isDirectory: false)
-      let hasText = (try? Data(contentsOf: recoveryURL))
-        .map { RecoveredText.isPresent(inRecoveryJSON: $0) } ?? false
-      return (url, manifest, hasText)
+      return (url, manifest, holdsRecoveredText(manifest, in: url))
     }
     return nil
+  }
+
+  /// True when the archive at `dir` holds recovered text: the manifest says so,
+  /// or recovery.json carries decodable text (archive() can throw after
+  /// recover.sh wrote it, before the manifest recorded the result).
+  private func holdsRecoveredText(_ manifest: ArchiveManifest?, in dir: URL) -> Bool {
+    if manifest?.recovery?.recovered == true {
+      return true
+    }
+    let recoveryURL = dir.appendingPathComponent("recovery.json", isDirectory: false)
+    return (try? Data(contentsOf: recoveryURL))
+      .map { RecoveredText.isPresent(inRecoveryJSON: $0) } ?? false
+  }
+
+  /// Record that the event behind `archiveDir` is final (recovered, terminal
+  /// diagnosis or retries exhausted): no further attempt will reuse it, so the
+  /// byte cap may delete it. Best effort; a missing manifest is left alone.
+  func markRetired(_ archiveDir: URL) throws {
+    let manifestURL = archiveDir.appendingPathComponent("manifest.json", isDirectory: false)
+    guard fileManager.fileExists(atPath: manifestURL.path) else {
+      return
+    }
+    var manifest = try JSONDecoder().decode(ArchiveManifest.self, from: Data(contentsOf: manifestURL))
+    guard manifest.retired != true else {
+      return
+    }
+    manifest.retired = true
+    try writeManifest(manifest, to: archiveDir)
   }
 
   /// Prefix for earlier attempts' WAL copies kept under `wal-history/`.
@@ -288,12 +330,22 @@ public struct ArchivePipeline {
   /// ones that hold the only copy of recovered text, without ever meeting the cap.
   /// It is counted from the next run on, once it is just another archive.
   ///
-  /// The byte cap removes archives still holding a full clone before any smaller
-  /// one, oldest first within each group. A compacted archive is the only copy of
-  /// its recovered text and frees next to nothing, so it goes only when deleting
-  /// every unprotected clone still leaves the total over the cap, and only when
-  /// deleting them can bring the total under it (protected archives still count,
-  /// so a protected clone alone over the cap leaves every compacted archive).
+  /// Neither the age cap nor the byte cap deletes an archive holding recovered
+  /// text; it may be the only copy. When such an archive still holds a `chat.db`
+  /// clone (it predates auto-compact, `auto_compact_recovered` is off, or
+  /// compaction failed) they drop only `chat.db` and `chat.db-shm`. The byte cap
+  /// treats a failed archive still due a retry (no recovery result yet, or a
+  /// retryable one, and the event is not final) the same way, so a retry keeps
+  /// the first attempt's WAL copies. A final one (manifest `retired`, or
+  /// `retryPending` says no) is deletable as before.
+  ///
+  /// The byte cap works through archives still holding a full clone before any
+  /// smaller one, oldest first within each group. Small archives are deleted
+  /// only when every unprotected clone is gone and deleting the deletable ones
+  /// can bring the total under the cap.
+  ///
+  /// Best effort: a removal that fails (e.g. the GUI deleted the archive first)
+  /// is logged and skipped. Only listing `archivesDir` throws.
   public func pruneArchives(protecting: URL? = nil) throws {
     guard fileManager.fileExists(atPath: archivesDir.path) else {
       return
@@ -314,7 +366,7 @@ public struct ArchivePipeline {
       // `protecting` survives the count cap too: the caller still returns and
       // may compact it.
       for url in archiveURLs.dropFirst(retentionLimit) where url.lastPathComponent != protectingName {
-        try fileManager.removeItem(at: url)
+        removeArchive(url)
       }
       archiveURLs = archiveURLs.enumerated()
         .filter { $0.offset < retentionLimit || $0.element.lastPathComponent == protectingName }
@@ -330,9 +382,16 @@ public struct ArchivePipeline {
       let cutoff = now().addingTimeInterval(-TimeInterval(maxArchiveAgeDays) * 86_400)
       var kept: [URL] = []
       for url in archiveURLs {
-        if !isProtected(url), let created = archiveDate(of: url), created < cutoff {
-          try fileManager.removeItem(at: url)
-        } else {
+        guard !isProtected(url), let created = archiveDate(of: url), created < cutoff else {
+          kept.append(url)
+          continue
+        }
+        if pruneDisposition(of: url) == .recovered {
+          if holdsSlimmableFiles(url) {
+            slimForPruning(url)
+          }
+          kept.append(url)
+        } else if !removeArchive(url) {
           kept.append(url)
         }
       }
@@ -340,34 +399,117 @@ public struct ArchivePipeline {
     }
 
     if maxArchiveBytes > 0 {
-      let sizes = archiveURLs.map { $0.lastPathComponent == protectingName ? 0 : allocatedSizeProbe($0) }
+      var sizes = archiveURLs.map { $0.lastPathComponent == protectingName ? 0 : allocatedSizeProbe($0) }
+      let dispositions = archiveURLs.map(pruneDisposition(of:))
       var total = sizes.reduce(0, +)
       // Full clones go first, oldest first; only then the small archives, oldest
       // first. Protected archives stay and keep counting towards `total`.
-      var removed = Set<Int>()
+      var done = Set<Int>()
       for clonesOnly in [true, false] {
         if !clonesOnly {
-          // A compacted archive is the only copy of its recovered text. Delete
-          // them only if that can actually meet the cap; when protected clones
-          // alone exceed it, keep them all.
+          // Small archives free next to nothing. Delete them only if that can
+          // actually meet the cap; when protected or kept archives alone exceed
+          // it, keep them all.
           let deletable = archiveURLs.indices
-            .filter { !isProtected(archiveURLs[$0]) && !removed.contains($0) }
+            .filter { !isProtected(archiveURLs[$0]) && !done.contains($0) && dispositions[$0] == .deletable }
             .reduce(Int64(0)) { $0 + sizes[$1] }
           if total - deletable > maxArchiveBytes { break }
         }
         var index = archiveURLs.count - 1
         while total > maxArchiveBytes, index >= 0 {
+          defer { index -= 1 }
           let url = archiveURLs[index]
-          if !isProtected(url), !removed.contains(index),
-             !clonesOnly || sizes[index] >= Self.fullCloneMinBytes {
-            try fileManager.removeItem(at: url)
-            total -= sizes[index]
-            removed.insert(index)
+          guard !isProtected(url), !done.contains(index) else { continue }
+          if clonesOnly {
+            guard sizes[index] >= Self.fullCloneMinBytes else { continue }
+            done.insert(index)
+            if dispositions[index] == .deletable {
+              if removeArchive(url) { total -= sizes[index] }
+            } else {
+              slimForPruning(url)
+              let slimmed = allocatedSizeProbe(url)
+              total -= sizes[index] - slimmed
+              sizes[index] = slimmed
+            }
+          } else if dispositions[index] == .deletable {
+            done.insert(index)
+            if removeArchive(url) { total -= sizes[index] }
           }
-          index -= 1
         }
       }
     }
+  }
+
+  /// What the age and byte caps may do with an archive.
+  enum PruneDisposition: Equatable {
+    /// Holds recovered text: never deleted by the age or byte caps.
+    case recovered
+    /// A failed attempt that may still be retried (no recovery result, or a
+    /// retryable one, and the event is not final): the byte cap slims it but
+    /// never deletes it.
+    case retryable
+    case deletable
+  }
+
+  func pruneDisposition(of url: URL) -> PruneDisposition {
+    let manifestURL = url.appendingPathComponent("manifest.json", isDirectory: false)
+    let manifest = (try? Data(contentsOf: manifestURL))
+      .flatMap { try? JSONDecoder().decode(ArchiveManifest.self, from: $0) }
+    if holdsRecoveredText(manifest, in: url) {
+      return .recovered
+    }
+    guard let manifest, manifest.compactionState != "slimmed", manifest.compactionState != "compacted",
+          manifest.retired != true else {
+      return .deletable
+    }
+    if let recovery = manifest.recovery, RecoveryComplete(
+      archiveDir: url,
+      recovered: recovery.recovered,
+      exitCode: recovery.exitCode,
+      failureCategory: recovery.failureCategory
+    ).isTerminalDiagnosis {
+      return .deletable
+    }
+    // A retryable-looking manifest cannot tell a pending retry from an
+    // exhausted one (or one whose event the detector dropped); the detector's
+    // state can.
+    if let retryPending, !retryPending(manifest.guid) {
+      return .deletable
+    }
+    return .retryable
+  }
+
+  private func holdsSlimmableFiles(_ url: URL) -> Bool {
+    ArchiveCompactor.slimmedFiles.contains {
+      fileManager.fileExists(atPath: url.appendingPathComponent($0, isDirectory: false).path)
+    }
+  }
+
+  /// Drop `chat.db` / `chat.db-shm`, keeping the WAL copies and reports.
+  private func slimForPruning(_ url: URL) {
+    do {
+      try ArchiveCompactor.slim(archiveDir: url, forPruning: true, fileManager: fileManager, now: now())
+    } catch {
+      log("prune slim failed dir=\(url.lastPathComponent) error=\(Self.describe(error))")
+    }
+  }
+
+  /// Delete one archive; logs and returns false when that fails.
+  @discardableResult
+  private func removeArchive(_ url: URL) -> Bool {
+    do {
+      try fileManager.removeItem(at: url)
+      return true
+    } catch {
+      log("prune remove failed dir=\(url.lastPathComponent) error=\(Self.describe(error))")
+      return false
+    }
+  }
+
+  /// Error domain and code only: localized descriptions carry full paths.
+  private static func describe(_ error: Error) -> String {
+    let nsError = error as NSError
+    return "\(nsError.domain):\(nsError.code)"
   }
 
   /// Allocated size from which the byte cap treats an archive as still holding a
@@ -673,6 +815,8 @@ public struct ArchiveManifest: Codable, Equatable {
   public var compactedAt: String?
   /// Why the chat.db clone was not taken (`"low_disk"`); `nil` when it was.
   public var snapshotSkippedReason: String?
+  /// `true` once the event is final and nothing will retry it; `nil` before.
+  public var retired: Bool?
 
   public static let snapshotSkippedLowDisk = "low_disk"
 
@@ -690,6 +834,7 @@ public struct ArchiveManifest: Codable, Equatable {
     case compactionState = "compaction_state"
     case compactedAt = "compacted_at"
     case snapshotSkippedReason = "snapshot_skipped_reason"
+    case retired
   }
 
   public init(
@@ -705,7 +850,8 @@ public struct ArchiveManifest: Codable, Equatable {
     recovery: ArchiveRecovery?,
     compactionState: String? = nil,
     compactedAt: String? = nil,
-    snapshotSkippedReason: String? = nil
+    snapshotSkippedReason: String? = nil,
+    retired: Bool? = nil
   ) {
     self.detectedAt = detectedAt
     self.rowid = rowid
@@ -720,6 +866,7 @@ public struct ArchiveManifest: Codable, Equatable {
     self.compactionState = compactionState
     self.compactedAt = compactedAt
     self.snapshotSkippedReason = snapshotSkippedReason
+    self.retired = retired
   }
 
   public init(from decoder: Decoder) throws {
@@ -743,6 +890,7 @@ public struct ArchiveManifest: Codable, Equatable {
     self.snapshotSkippedReason = try container.decodeIfPresent(
       String.self, forKey: .snapshotSkippedReason
     )
+    self.retired = try container.decodeIfPresent(Bool.self, forKey: .retired)
   }
 }
 

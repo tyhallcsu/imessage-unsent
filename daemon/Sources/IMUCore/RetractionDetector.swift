@@ -377,6 +377,12 @@ public final class RetractionDetector {
     return isFinal
   }
 
+  /// True while `guid` has a live attempt count: a retryable failure below
+  /// the `maxAttempts` ceiling that a later detect() will hand back.
+  public func isRetryPending(guid: String) -> Bool {
+    state.attemptCounts[guid] != nil
+  }
+
   public func currentState() -> DetectorState {
     state
   }

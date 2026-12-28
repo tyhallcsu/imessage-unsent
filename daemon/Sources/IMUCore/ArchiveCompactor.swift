@@ -164,9 +164,15 @@ public enum ArchiveCompactor {
   /// Refuses on any archive holding recovered text (manifest flag or decodable
   /// recovery.json) and on an already-compacted one. A removal failure leaves
   /// the state unset, so the next call retries.
+  ///
+  /// `forPruning` is the retention caps' variant (`ArchivePipeline.pruneArchives`):
+  /// it also slims archives holding recovered text, which the caps must never
+  /// delete, and leaves `compaction_state` alone so the archive can still be
+  /// compacted, or re-archived by a retry.
   @discardableResult
   public static func slim(
     archiveDir: URL,
+    forPruning: Bool = false,
     fileManager: FileManager = .default,
     now: Date = Date()
   ) throws -> ArchiveCompactionResult {
@@ -190,7 +196,7 @@ public enum ArchiveCompactor {
     let recoveryURL = archiveDir.appendingPathComponent("recovery.json", isDirectory: false)
     let recoveryHasText = (try? Data(contentsOf: recoveryURL))
       .map { RecoveredText.isPresent(inRecoveryJSON: $0) } ?? false
-    if manifest.recovery?.recovered == true || recoveryHasText {
+    if !forPruning, manifest.recovery?.recovered == true || recoveryHasText {
       throw ArchiveCompactionError.recoveredArchive(archiveDir.path)
     }
 
@@ -212,7 +218,7 @@ public enum ArchiveCompactor {
       }
     }
 
-    if failedRemovals.isEmpty {
+    if failedRemovals.isEmpty, !forPruning {
       manifest.compactionState = "slimmed"
       manifest.compactedAt = ISO8601DateFormatter.archiveCompactionISO.string(from: now)
       do {
