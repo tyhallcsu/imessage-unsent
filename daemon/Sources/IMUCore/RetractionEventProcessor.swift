@@ -148,6 +148,11 @@ public struct RetractionEventProcessor {
     guard !keepFailedSnapshots else {
       return false
     }
+    // A control-socket rerun is reading this archive's chat.db right now.
+    guard !archivePipeline.recoveryLocks.isLocked(archiveDir) else {
+      log("slim skipped dir=\(archiveDir.lastPathComponent) reason=rerun_in_progress")
+      return false
+    }
     do {
       let result = try ArchiveCompactor.slim(archiveDir: archiveDir)
       log(

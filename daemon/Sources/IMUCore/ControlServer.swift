@@ -35,6 +35,9 @@ public final class ControlServer {
   /// Optional so tests and any caller without Full Disk Access simply get no
   /// names rather than a failure (#179).
   private let addressBook: AddressBookDirectory?
+  /// Runs the `rerun` op. `nil` (tests that don't need it) answers
+  /// `unavailable` rather than failing.
+  private let archivePipeline: ArchivePipeline?
   private let version: String
   private let dataDir: URL
   private let notificationsShow: Bool
@@ -64,6 +67,7 @@ public final class ControlServer {
     dataDir: URL,
     notificationsShow: Bool,
     addressBook: AddressBookDirectory? = nil,
+    archivePipeline: ArchivePipeline? = nil,
     logger: ((String) -> Void)? = nil
   ) {
     self.socketPath = socketPath
@@ -73,6 +77,7 @@ public final class ControlServer {
     self.dataDir = dataDir
     self.notificationsShow = notificationsShow
     self.addressBook = addressBook
+    self.archivePipeline = archivePipeline
     self.logger = logger
   }
 
@@ -298,10 +303,12 @@ public final class ControlServer {
         return makeError(code: "bad_request", message: "force must be a boolean")
       }
       return makeCompact(id: object["id"] as? String, force: force)
+    case "rerun":
+      return makeRerun(id: object["id"] as? String)
     default:
       return makeError(
         code: "read_only",
-        message: "op \(op) is not permitted: control server only allows ping/status/recent/delete/compact"
+        message: "op \(op) is not permitted: control server only allows ping/status/recent/delete/compact/rerun"
       )
     }
   }
@@ -356,9 +363,12 @@ public final class ControlServer {
     return encodeJSON(["ok": true, "recoveries": recoveries])
   }
 
-  private func makeDelete(id: String?) -> Data {
+  /// The archive directory for a client-supplied id, or the error response.
+  /// The id must match the archive-name pattern, so it can never name a path
+  /// outside `archivesDir`.
+  private func archiveTarget(id: String?) -> Result<(id: String, url: URL), RequestError> {
     guard let id, !id.isEmpty else {
-      return makeError(code: "bad_request", message: "missing or empty id")
+      return .failure(RequestError(code: "bad_request", message: "missing or empty id"))
     }
     let nsId = id as NSString
     let isWellFormed = ArchiveHistoryReader.archiveDirectoryNamePattern.firstMatch(
@@ -366,9 +376,31 @@ public final class ControlServer {
       range: NSRange(location: 0, length: nsId.length)
     ) != nil
     guard isWellFormed else {
-      return makeError(code: "bad_request", message: "invalid archive id")
+      return .failure(RequestError(code: "bad_request", message: "invalid archive id"))
     }
-    let target = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
+    let url = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
+    // A rerun is writing into this archive; deleting or compacting it now would
+    // pull its files out from under recover.sh.
+    if ArchiveRecoveryLocks.shared.isLocked(url) || archivePipeline?.recoveryLocks.isLocked(url) == true {
+      return .failure(RequestError(code: "busy", message: "a recovery is running for this archive"))
+    }
+    return .success((id, url))
+  }
+
+  private struct RequestError: Error {
+    let code: String
+    let message: String
+  }
+
+  private func makeDelete(id rawId: String?) -> Data {
+    let id: String
+    let target: URL
+    switch archiveTarget(id: rawId) {
+    case let .failure(error):
+      return makeError(code: error.code, message: error.message)
+    case let .success(resolved):
+      (id, target) = resolved
+    }
     var isDir: ObjCBool = false
     guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir), isDir.boolValue else {
       return makeError(code: "not_found", message: "archive not found")
@@ -385,19 +417,15 @@ public final class ControlServer {
   /// false keeps the #172 refusal for archives without recovered text; true is
   /// the GUI's explicitly confirmed "reclaim space from an archive that
   /// recovered nothing".
-  private func makeCompact(id: String?, force: Bool) -> Data {
-    guard let id, !id.isEmpty else {
-      return makeError(code: "bad_request", message: "missing or empty id")
+  private func makeCompact(id rawId: String?, force: Bool) -> Data {
+    let id: String
+    let target: URL
+    switch archiveTarget(id: rawId) {
+    case let .failure(error):
+      return makeError(code: error.code, message: error.message)
+    case let .success(resolved):
+      (id, target) = resolved
     }
-    let nsId = id as NSString
-    let isWellFormed = ArchiveHistoryReader.archiveDirectoryNamePattern.firstMatch(
-      in: id,
-      range: NSRange(location: 0, length: nsId.length)
-    ) != nil
-    guard isWellFormed else {
-      return makeError(code: "bad_request", message: "invalid archive id")
-    }
-    let target = historyReader.archivesDir.appendingPathComponent(id, isDirectory: true)
     do {
       let result = try ArchiveCompactor.compact(archiveDir: target, force: force)
       logger?("compact ok id=\(id) force=\(force) bytes_reclaimed=\(result.bytesReclaimed) removed=\(result.removedFiles.count)")
@@ -421,6 +449,58 @@ public final class ControlServer {
       return makeError(code: code, message: error.localizedDescription)
     } catch {
       return makeError(code: "internal_error", message: "compact failed: \(error.localizedDescription)")
+    }
+  }
+
+  /// Re-runs recover.sh on an existing archive's own files (no live
+  /// ~/Library/Messages access, no new archive). Blocks this client's handler
+  /// for up to the pipeline's recovery timeout; clients must wait that long.
+  /// A second rerun of the same archive while one runs gets `busy`.
+  private func makeRerun(id rawId: String?) -> Data {
+    guard let archivePipeline else {
+      return makeError(code: "unavailable", message: "rerun is not available in this daemon")
+    }
+    let id: String
+    let target: URL
+    switch archiveTarget(id: rawId) {
+    case let .failure(error):
+      return makeError(code: error.code, message: error.message)
+    case let .success(resolved):
+      (id, target) = resolved
+    }
+    do {
+      let complete = try archivePipeline.rerun(archiveDir: target)
+      // Same reader the `recent` op uses, so the response and the next History
+      // refresh agree; it only reports text that decodes (#172).
+      let recoveryURL = target.appendingPathComponent("recovery.json", isDirectory: false)
+      let text = (try? Data(contentsOf: recoveryURL)).flatMap(RecoveredText.decode(fromRecoveryJSON:))
+      let recovered = text != nil
+      logger?(
+        "rerun ok id=\(id) recovered=\(recovered) exit=\(complete.exitCode.map(String.init) ?? "none") "
+          + "category=\(complete.failureCategory?.rawValue ?? "none")"
+      )
+      return encodeJSON([
+        "ok": true,
+        "rerun": id,
+        "recovered": recovered,
+        "text": text as Any? ?? NSNull(),
+        "failure_category": (recovered ? nil : complete.failureCategory?.rawValue) as Any? ?? NSNull(),
+        "exit_code": complete.exitCode as Any? ?? NSNull()
+      ])
+    } catch let error as ArchiveRerunError {
+      let code: String
+      switch error {
+      case .archiveNotFound: code = "not_found"
+      case .manifestUnreadable: code = "bad_request"
+      case .alreadyRecovered: code = "already_recovered"
+      case .noEvidence: code = "no_evidence"
+      case .busy: code = "busy"
+      case .writeFailed: code = "internal_error"
+      }
+      logger?("rerun refused id=\(id) code=\(code)")
+      return makeError(code: code, message: error.localizedDescription)
+    } catch {
+      return makeError(code: "internal_error", message: "rerun failed: \(error.localizedDescription)")
     }
   }
 

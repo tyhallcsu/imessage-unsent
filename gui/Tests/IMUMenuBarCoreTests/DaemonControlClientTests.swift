@@ -145,6 +145,65 @@ final class DaemonControlClientTests: XCTestCase {
     XCTAssertTrue(force.boolValue)
   }
 
+  func testRerunSendsIdAndParsesRecoveredText() throws {
+    server = try startFakeServer(
+      response: #"{"ok":true,"rerun":"2026-04-30T120000Z-101","recovered":true,"text":"hello","failure_category":null,"exit_code":0}"#
+    )
+    let client = DaemonControlClient(socketURL: socketURL)
+
+    let result = client.rerun(id: "2026-04-30T120000Z-101")
+
+    XCTAssertEqual(result, RerunResult(ok: true, recovered: true, text: "hello"))
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: server.lastRequest()) as? [String: Any])
+    XCTAssertEqual(json["op"] as? String, "rerun")
+    XCTAssertEqual(json["id"] as? String, "2026-04-30T120000Z-101")
+  }
+
+  func testRerunParsesFailureCategoryWhenNothingRecovered() throws {
+    server = try startFakeServer(
+      response: #"{"ok":true,"rerun":"a","recovered":false,"text":null,"failure_category":"overflow_unfollowed","exit_code":0}"#
+    )
+    let result = DaemonControlClient(socketURL: socketURL).rerun(id: "a")
+
+    XCTAssertTrue(result.ok)
+    XCTAssertFalse(result.recovered)
+    XCTAssertNil(result.text)
+    XCTAssertEqual(result.failureCategory, .overflowUnfollowed)
+  }
+
+  /// `recovered: true` with no text is not a recovery: only text the daemon
+  /// could decode counts (#172).
+  func testRerunTreatsRecoveredWithoutTextAsNotRecovered() throws {
+    server = try startFakeServer(response: #"{"ok":true,"rerun":"a","recovered":true,"text":""}"#)
+    let result = DaemonControlClient(socketURL: socketURL).rerun(id: "a")
+    XCTAssertTrue(result.ok)
+    XCTAssertFalse(result.recovered)
+    XCTAssertNil(result.text)
+  }
+
+  func testRerunSurfacesDaemonErrorCode() throws {
+    server = try startFakeServer(
+      response: #"{"ok":false,"error":{"code":"busy","message":"a recovery is already running for archive a"}}"#
+    )
+    let result = DaemonControlClient(socketURL: socketURL).rerun(id: "a")
+
+    XCTAssertFalse(result.ok)
+    XCTAssertEqual(result.errorCode, "busy")
+    XCTAssertEqual(result.errorMessage, "a recovery is already running for archive a")
+  }
+
+  func testRerunRejectsEmptyIdLocallyWithoutHittingServer() {
+    let result = DaemonControlClient(socketURL: socketURL).rerun(id: "")
+    XCTAssertFalse(result.ok)
+    XCTAssertEqual(result.errorCode, "bad_request")
+  }
+
+  func testRerunReportsNoResponseWhenDaemonIsDown() {
+    let result = DaemonControlClient(socketURL: socketURL).rerun(id: "a")
+    XCTAssertFalse(result.ok)
+    XCTAssertEqual(result.errorMessage, "no response from daemon")
+  }
+
   // MARK: - Helpers
 
   private func startFakeServer(response: String) throws -> FakeUnixSocketServer {

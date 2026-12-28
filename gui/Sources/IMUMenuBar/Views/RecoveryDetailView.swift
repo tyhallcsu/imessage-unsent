@@ -11,6 +11,7 @@ struct RecoveryDetailView: View {
   let dismiss: () -> Void
 
   @StateObject private var retryModel: IPhoneBackupRetryModel
+  @StateObject private var rerunModel: ArchiveRerunModel
   @State private var currentDetail: RecoveryDetail?
   @State private var currentLoadError: String?
 
@@ -29,7 +30,8 @@ struct RecoveryDetailView: View {
     detail: RecoveryDetail?,
     loadError: String?,
     dismiss: @escaping () -> Void,
-    retryRunner: IPhoneBackupRetryRunning = IPhoneBackupRetryRunner()
+    retryRunner: IPhoneBackupRetryRunning = IPhoneBackupRetryRunner(),
+    rerunner: ArchiveRerunning = DaemonArchiveRerunner()
   ) {
     self.model = model
     self.entry = group.primary
@@ -38,6 +40,7 @@ struct RecoveryDetailView: View {
     _currentDetail = State(initialValue: detail)
     _currentLoadError = State(initialValue: loadError)
     _retryModel = StateObject(wrappedValue: IPhoneBackupRetryModel(runner: retryRunner))
+    _rerunModel = StateObject(wrappedValue: ArchiveRerunModel(rerunner: rerunner))
   }
 
   var body: some View {
@@ -98,6 +101,12 @@ struct RecoveryDetailView: View {
 
   private var isCompacted: Bool {
     compactableIds.isEmpty || didCompact
+  }
+
+  /// `isCompacted` also covers slimmed archives, which still hold the WAL a
+  /// re-run scans. This is only the "nothing left at all" state.
+  private var isFullyCompacted: Bool {
+    entry.isCompacted || didCompact
   }
 
   private var header: some View {
@@ -172,13 +181,24 @@ struct RecoveryDetailView: View {
           if shouldShowIPhoneBackupRetry {
             HStack(alignment: .center, spacing: 10) {
               Button {
+                rerunRecovery()
+              } label: {
+                Label("Re-run recovery", systemImage: "arrow.clockwise")
+              }
+              // Works on slimmed archives too (WAL-only); only a fully
+              // compacted archive has nothing left to scan.
+              .disabled(rerunModel.isRunning || retryModel.isRunning || isFullyCompacted)
+              .help(isFullyCompacted
+                    ? "Re-run unavailable: this archive's snapshots were deleted"
+                    : "Run the current recover.sh again on this archive's saved WAL and snapshots.")
+              Button {
                 retryFromIPhoneBackup()
               } label: {
                 Label("Try iPhone backup", systemImage: "iphone")
               }
               // A slimmed archive has no chat.db; recover.sh would take a fresh
               // full copy of the live database to rebuild it.
-              .disabled(retryModel.isRunning || isCompacted || entry.isSlimmed)
+              .disabled(retryModel.isRunning || rerunModel.isRunning || isCompacted || entry.isSlimmed)
               .help(isCompacted
                     ? "Retry unavailable after compaction"
                     : entry.isSlimmed
@@ -287,6 +307,9 @@ struct RecoveryDetailView: View {
           .foregroundStyle(.orange)
           .font(.caption)
           .lineLimit(2)
+      } else if let statusText = rerunModel.statusMessage,
+                let statusImage = rerunModel.statusSystemImage {
+        retryStatusChip(text: statusText, systemImage: statusImage)
       } else if let statusText = retryModel.statusMessage,
                 let statusImage = retryModel.statusSystemImage {
         retryStatusChip(text: statusText, systemImage: statusImage)
@@ -353,6 +376,18 @@ struct RecoveryDetailView: View {
         currentLoadError = nil
         model.refreshInBackground()
       }
+    }
+  }
+
+  private func rerunRecovery() {
+    let archiveDir = URL(fileURLWithPath: entry.archivePath, isDirectory: true)
+    let id = entry.id
+    Task { @MainActor in
+      if let reloadedDetail = await rerunModel.rerun(id: id, archiveDir: archiveDir) {
+        currentDetail = reloadedDetail
+        currentLoadError = nil
+      }
+      model.refreshInBackground()
     }
   }
 

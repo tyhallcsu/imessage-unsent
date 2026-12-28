@@ -1,0 +1,437 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import IMUCore
+
+/// The `rerun` op: re-run recover.sh against an existing archive's own files so
+/// an archive that failed under an older extractor can benefit from a newer one.
+final class ControlServerRerunTests: XCTestCase {
+  private var workDir: URL!
+  private var archivesDir: URL!
+  private var liveDir: URL!
+  private var socketPath: URL!
+  private var server: ControlServer!
+
+  private let archiveId = "2026-04-30T130000Z-200"
+  private let fixtureGUID = "00000000-0000-0000-0000-000000000001"
+  private let fixtureText = "Recovered fixture message: hello WAL data!"
+
+  override func setUpWithError() throws {
+    signal(SIGPIPE, SIG_IGN)
+    workDir = URL(
+      fileURLWithPath: "/private/tmp/imu-rr-\(UUID().uuidString.prefix(8))",
+      isDirectory: true
+    )
+    archivesDir = workDir.appendingPathComponent("archives", isDirectory: true)
+    // Never created: a rerun must not need (or touch) a live Messages dir.
+    liveDir = workDir.appendingPathComponent("Messages", isDirectory: true)
+    try FileManager.default.createDirectory(at: archivesDir, withIntermediateDirectories: true)
+    socketPath = workDir.appendingPathComponent("daemon.sock", isDirectory: false)
+  }
+
+  override func tearDown() {
+    server?.stop()
+    if let workDir {
+      try? FileManager.default.removeItem(at: workDir)
+    }
+    server = nil
+    workDir = nil
+    archivesDir = nil
+    liveDir = nil
+    socketPath = nil
+  }
+
+  private var archiveDir: URL {
+    archivesDir.appendingPathComponent(archiveId, isDirectory: true)
+  }
+
+  // MARK: - Real recover.sh
+
+  /// A slimmed archive (no chat.db) whose WAL copy still holds the pre-retract
+  /// page: the rerun must recover it in WAL-only mode, rewrite recovery.json
+  /// and the manifest in place, and the next `recent` must show the text.
+  func testRerunRecoversFromWALOnlyArchiveWithRealRecoverScript() throws {
+    try writeArchive(guid: fixtureGUID, category: "wal_checkpointed", compactionState: "slimmed")
+    let fixtures = workDir.appendingPathComponent("built-fixture", isDirectory: true)
+    try runProcess(
+      repoRoot().appendingPathComponent("tests/fixtures/build-fixture.sh", isDirectory: false),
+      arguments: [fixtures.path]
+    )
+    try FileManager.default.copyItem(
+      at: fixtures.appendingPathComponent("chat.db-wal", isDirectory: false),
+      to: archiveDir.appendingPathComponent("chat.db-wal", isDirectory: false)
+    )
+    try startServer(recoverScript: repoRoot().appendingPathComponent("scripts/recover.sh", isDirectory: false))
+
+    let response = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#, timeout: 120)
+
+    XCTAssertEqual(response["ok"] as? Bool, true, "\(response)")
+    XCTAssertEqual(response["rerun"] as? String, archiveId)
+    XCTAssertEqual(response["recovered"] as? Bool, true)
+    XCTAssertEqual(response["text"] as? String, fixtureText)
+    XCTAssertTrue(response["failure_category"] is NSNull)
+
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("chat.db").path),
+      "WAL-only rerun must not rebuild a chat.db (that would mean copying the live database)"
+    )
+    XCTAssertFalse(FileManager.default.fileExists(atPath: liveDir.path))
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: archivesDir.path),
+      [archiveId],
+      "rerun must never create a new archive directory"
+    )
+    XCTAssertTrue(FileManager.default.fileExists(
+      atPath: archiveDir.appendingPathComponent("recovery.previous.json").path
+    ))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: archiveDir.appendingPathComponent("report.txt").path))
+
+    let manifest = try readJSON(archiveDir.appendingPathComponent("manifest.json"))
+    let recovery = try XCTUnwrap(manifest["recovery"] as? [String: Any])
+    XCTAssertEqual(recovery["recovered"] as? Bool, true)
+    XCTAssertEqual(manifest["compaction_state"] as? String, "slimmed", "rerun leaves compaction state alone")
+
+    let recent = try roundTrip(#"{"op":"recent","limit":5}"#)
+    let entry = try XCTUnwrap((recent["recoveries"] as? [[String: Any]])?.first)
+    XCTAssertEqual(entry["recovered"] as? Bool, true)
+    XCTAssertEqual(entry["text"] as? String, fixtureText)
+    XCTAssertTrue(entry["failure_category"] is NSNull)
+  }
+
+  // MARK: - Fake recover.sh
+
+  func testRerunWithChatDBPresentDoesNotPassWalOnly() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed")
+    try Data(repeating: 0, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db"))
+    let argsFile = workDir.appendingPathComponent("args.txt")
+    try startServer(recoverScript: fakeRecoverScript(argsFile: argsFile, category: "overflow_unfollowed"))
+
+    let response = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#, timeout: 30)
+
+    XCTAssertEqual(response["ok"] as? Bool, true, "\(response)")
+    XCTAssertEqual(response["recovered"] as? Bool, false)
+    XCTAssertEqual(response["failure_category"] as? String, "overflow_unfollowed")
+    XCTAssertEqual(response["exit_code"] as? Int, 0)
+    let args = try String(contentsOf: argsFile, encoding: .utf8).split(separator: "\n").map(String.init)
+    XCTAssertFalse(args.contains("--wal-only"), "\(args)")
+    XCTAssertTrue(args.contains(archiveDir.path), "recover.sh must run with --work <archive>")
+
+    // The failure category is updated everywhere the GUI reads it.
+    let manifest = try readJSON(archiveDir.appendingPathComponent("manifest.json"))
+    let recovery = try XCTUnwrap(manifest["recovery"] as? [String: Any])
+    XCTAssertEqual(recovery["failure_category"] as? String, "overflow_unfollowed")
+    let recent = try roundTrip(#"{"op":"recent","limit":5}"#)
+    let entry = try XCTUnwrap((recent["recoveries"] as? [[String: Any]])?.first)
+    XCTAssertEqual(entry["failure_category"] as? String, "overflow_unfollowed")
+  }
+
+  func testRerunWithoutChatDBPassesWalOnlyAndGUID() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed", compactionState: "slimmed")
+    try Data(repeating: 1, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db-wal"))
+    let argsFile = workDir.appendingPathComponent("args.txt")
+    try startServer(recoverScript: fakeRecoverScript(argsFile: argsFile, category: "wal_checkpointed"))
+
+    let response = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#, timeout: 30)
+
+    XCTAssertEqual(response["ok"] as? Bool, true, "\(response)")
+    let args = try String(contentsOf: argsFile, encoding: .utf8).split(separator: "\n").map(String.init)
+    XCTAssertTrue(args.contains("--wal-only"), "\(args)")
+    let guidIndex = try XCTUnwrap(args.firstIndex(of: "--guid"))
+    XCTAssertEqual(args[guidIndex + 1], "guid-200")
+  }
+
+  /// Undecodable Base64 is not recovered text (#172): the rerun reports a
+  /// failure, never the garbage.
+  func testRerunNeverReportsUndecodableText() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed")
+    try Data(repeating: 1, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db-wal"))
+    let script = try makeExecutableScript(name: "garbage.sh", body: """
+    #!/bin/bash
+    echo '{"schema_version":1,"recovered":{"text_b64":"!!!not-base64!!!","failure_category":null}}'
+    """)
+    try startServer(recoverScript: script)
+
+    let response = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#, timeout: 30)
+
+    XCTAssertEqual(response["ok"] as? Bool, true, "\(response)")
+    XCTAssertEqual(response["recovered"] as? Bool, false)
+    XCTAssertTrue(response["text"] is NSNull)
+  }
+
+  func testConcurrentRerunOfSameArchiveIsRefused() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed")
+    try Data(repeating: 1, count: 4096).write(to: archiveDir.appendingPathComponent("chat.db-wal"))
+    let started = workDir.appendingPathComponent("started")
+    let release = workDir.appendingPathComponent("release")
+    let script = try makeExecutableScript(name: "slow.sh", body: """
+    #!/bin/bash
+    touch '\(started.path)'
+    for _ in $(seq 1 300); do [[ -e '\(release.path)' ]] && break; sleep 0.1; done
+    echo '{"schema_version":1,"recovered":{"text_b64":null,"failure_category":"wal_buffer_miss"}}'
+    """)
+    try startServer(recoverScript: script)
+
+    var first: [String: Any]?
+    let done = expectation(description: "first rerun returns")
+    DispatchQueue.global().async {
+      first = try? self.roundTrip(#"{"op":"rerun","id":"\#(self.archiveId)"}"#, timeout: 60)
+      done.fulfill()
+    }
+    try waitForFile(started, seconds: 20)
+
+    let second = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#)
+    XCTAssertEqual(second["ok"] as? Bool, false)
+    XCTAssertEqual((second["error"] as? [String: Any])?["code"] as? String, "busy")
+
+    // Delete and compact must not pull files out from under the running rerun.
+    for request in [
+      #"{"op":"delete","id":"\#(archiveId)"}"#,
+      #"{"op":"compact","id":"\#(archiveId)","force":true}"#
+    ] {
+      let refused = try roundTrip(request)
+      XCTAssertEqual((refused["error"] as? [String: Any])?["code"] as? String, "busy", request)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: archiveDir.path))
+
+    FileManager.default.createFile(atPath: release.path, contents: Data())
+    wait(for: [done], timeout: 60)
+    XCTAssertEqual(first?["ok"] as? Bool, true, "\(String(describing: first))")
+    XCTAssertEqual(first?["failure_category"] as? String, "wal_buffer_miss")
+
+    // Lock released: a later rerun runs again.
+    let third = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#, timeout: 30)
+    XCTAssertEqual(third["ok"] as? Bool, true, "\(third)")
+  }
+
+  // MARK: - Refusals
+
+  func testRerunUnknownIdIsNotFound() throws {
+    try startServer(recoverScript: try fakeRecoverScript(argsFile: workDir.appendingPathComponent("a"), category: "unknown"))
+    let response = try roundTrip(#"{"op":"rerun","id":"2026-01-01T000000Z-999"}"#)
+    XCTAssertEqual(response["ok"] as? Bool, false)
+    XCTAssertEqual((response["error"] as? [String: Any])?["code"] as? String, "not_found")
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: archivesDir.path), [])
+  }
+
+  func testRerunRejectsMalformedOrMissingId() throws {
+    try startServer(recoverScript: try fakeRecoverScript(argsFile: workDir.appendingPathComponent("a"), category: "unknown"))
+    for request in [
+      #"{"op":"rerun"}"#,
+      #"{"op":"rerun","id":""}"#,
+      #"{"op":"rerun","id":"../archives"}"#
+    ] {
+      let response = try roundTrip(request)
+      XCTAssertEqual((response["error"] as? [String: Any])?["code"] as? String, "bad_request", request)
+    }
+  }
+
+  func testRerunRefusesArchiveThatAlreadyHoldsText() throws {
+    try writeArchive(guid: "guid-200", category: nil, textB64: Data("hi".utf8).base64EncodedString())
+    let argsFile = workDir.appendingPathComponent("args.txt")
+    try startServer(recoverScript: fakeRecoverScript(argsFile: argsFile, category: "unknown"))
+
+    let response = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#)
+
+    XCTAssertEqual((response["error"] as? [String: Any])?["code"] as? String, "already_recovered")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: argsFile.path), "recover.sh must not run")
+  }
+
+  func testRerunRefusesCompactedArchiveWithNoEvidence() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed", compactionState: "compacted")
+    let argsFile = workDir.appendingPathComponent("args.txt")
+    try startServer(recoverScript: fakeRecoverScript(argsFile: argsFile, category: "unknown"))
+
+    let response = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#)
+
+    XCTAssertEqual((response["error"] as? [String: Any])?["code"] as? String, "no_evidence")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: argsFile.path), "recover.sh must not run")
+  }
+
+  func testRerunWithoutPipelineIsUnavailable() throws {
+    try writeArchive(guid: "guid-200", category: "wal_checkpointed")
+    server = ControlServer(
+      socketPath: socketPath,
+      statusBoard: DaemonStatusBoard(now: Date(timeIntervalSince1970: 1_800_000_000)),
+      historyReader: ArchiveHistoryReader(archivesDir: archivesDir),
+      version: "test-0.1",
+      dataDir: workDir,
+      notificationsShow: true
+    )
+    try server.start()
+    let response = try roundTrip(#"{"op":"rerun","id":"\#(archiveId)"}"#)
+    XCTAssertEqual((response["error"] as? [String: Any])?["code"] as? String, "unavailable")
+  }
+
+  // MARK: - Helpers
+
+  private func startServer(recoverScript: URL) throws {
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: liveDir,
+      archivesDir: archivesDir,
+      recoverScriptURL: recoverScript,
+      recoveryTimeout: 90,
+      recoveryLocks: ArchiveRecoveryLocks()
+    )
+    server = ControlServer(
+      socketPath: socketPath,
+      statusBoard: DaemonStatusBoard(now: Date(timeIntervalSince1970: 1_800_000_000)),
+      historyReader: ArchiveHistoryReader(archivesDir: archivesDir),
+      version: "test-0.1",
+      dataDir: workDir,
+      notificationsShow: true,
+      archivePipeline: pipeline
+    )
+    try server.start()
+  }
+
+  private func fakeRecoverScript(argsFile: URL, category: String) throws -> URL {
+    try makeExecutableScript(name: "fake-recover.sh", body: """
+    #!/bin/bash
+    printf '%s\\n' "$@" > '\(argsFile.path)'
+    echo '{"schema_version":1,"recovered":{"text_b64":null,"failure_category":"\(category)"}}'
+    """)
+  }
+
+  private func writeArchive(
+    guid: String,
+    category: String?,
+    textB64: String? = nil,
+    compactionState: String? = nil
+  ) throws {
+    try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+    var manifest: [String: Any] = [
+      "detected_at": "2026-04-30T13:00:00.000Z",
+      "rowid": 200,
+      "guid": guid,
+      "handle": "+15551234567",
+      "edited_at": 0,
+      "snapshot_started_at": "2026-04-30T13:00:00.000Z",
+      "snapshot_finished_at": "2026-04-30T13:00:00.500Z",
+      "snap_files": [String: Any](),
+      "recovery": [
+        "started_at": "2026-04-30T13:00:00.000Z",
+        "finished_at": "2026-04-30T13:00:01.000Z",
+        "exit_code": 0,
+        "recovered": textB64 != nil,
+        "error": NSNull(),
+        "failure_category": category as Any? ?? NSNull()
+      ] as [String: Any]
+    ]
+    if let compactionState {
+      manifest["compaction_state"] = compactionState
+    }
+    try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
+      .write(to: archiveDir.appendingPathComponent("manifest.json", isDirectory: false))
+    let recovery: [String: Any] = [
+      "schema_version": 1,
+      "recovered": [
+        "text_b64": textB64 as Any? ?? NSNull(),
+        "failure_category": category as Any? ?? NSNull()
+      ] as [String: Any],
+      "error": NSNull()
+    ]
+    try JSONSerialization.data(withJSONObject: recovery, options: [.prettyPrinted])
+      .write(to: archiveDir.appendingPathComponent("recovery.json", isDirectory: false))
+  }
+
+  private func makeExecutableScript(name: String, body: String) throws -> URL {
+    let url = workDir.appendingPathComponent(name, isDirectory: false)
+    try body.write(to: url, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    return url
+  }
+
+  private func waitForFile(_ url: URL, seconds: TimeInterval) throws {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !FileManager.default.fileExists(atPath: url.path) {
+      guard Date() < deadline else {
+        throw XCTSkip("fake recover.sh never started")
+      }
+      usleep(20_000)
+    }
+  }
+
+  private func readJSON(_ url: URL) throws -> [String: Any] {
+    try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+  }
+
+  private func repoRoot() -> URL {
+    URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+  }
+
+  private func runProcess(_ executable: URL, arguments: [String]) throws {
+    let process = Process()
+    process.executableURL = executable
+    process.arguments = arguments
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    process.waitUntilExit()
+    XCTAssertEqual(process.terminationStatus, 0, "\(executable.lastPathComponent) failed")
+  }
+
+  private func roundTrip(_ request: String, timeout: Int = 5) throws -> [String: Any] {
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    defer { Darwin.close(fd) }
+    var tv = timeval(tv_sec: timeout, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.path.utf8CString)
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuffer in
+      let buffer = rawBuffer.bindMemory(to: CChar.self)
+      for index in pathBytes.indices {
+        buffer[index] = pathBytes[index]
+      }
+    }
+    let connected = withUnsafePointer(to: &addr) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    XCTAssertEqual(connected, 0, "connect to test socket")
+
+    let payload = Data((request + "\n").utf8)
+    _ = payload.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, payload.count, 0) }
+    var buffer = Data()
+    var byte: UInt8 = 0
+    while buffer.count < 65_536 {
+      let n = Darwin.recv(fd, &byte, 1, 0)
+      if n <= 0 || byte == 0x0A { break }
+      buffer.append(byte)
+    }
+    return try XCTUnwrap(JSONSerialization.jsonObject(with: buffer) as? [String: Any])
+  }
+}
+
+final class ArchiveRecoveryLocksTests: XCTestCase {
+  func testTryLockRefusesWhileHeldAndLockWaitsForRelease() {
+    let locks = ArchiveRecoveryLocks()
+    let dir = URL(fileURLWithPath: "/Users/example/archives/2026-04-30T130000Z-200", isDirectory: true)
+    let other = URL(fileURLWithPath: "/Users/example/archives/2026-04-30T130000Z-201", isDirectory: true)
+
+    XCTAssertTrue(locks.tryLock(dir))
+    XCTAssertFalse(locks.tryLock(dir), "a second run of the same archive is refused")
+    XCTAssertTrue(locks.tryLock(other), "other archives are independent")
+    locks.unlock(other)
+
+    let acquired = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      locks.lock(dir)
+      locks.unlock(dir)
+      acquired.signal()
+    }
+    XCTAssertEqual(acquired.wait(timeout: .now() + 0.2), .timedOut, "lock must wait while held")
+    locks.unlock(dir)
+    XCTAssertEqual(acquired.wait(timeout: .now() + 5), .success)
+    XCTAssertFalse(locks.isLocked(dir))
+  }
+}

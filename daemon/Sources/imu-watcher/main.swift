@@ -106,6 +106,7 @@ final class WatcherDaemon {
       dataDir: dataDir,
       notificationsShow: config.notifications.show,
       addressBook: AddressBookDirectory(),
+      archivePipeline: archivePipeline,
       logger: { [weak self] message in self?.log(message) }
     )
     try server.start()
