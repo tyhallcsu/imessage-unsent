@@ -163,6 +163,51 @@ final class FailedArchiveSlimmingTests: XCTestCase {
     assertSlimmed(dir)
   }
 
+  /// Review of #228: an event whose retries are exhausted is final, so the byte
+  /// cap must be able to delete its archive just like a terminal diagnosis kept
+  /// by keep_failed_snapshots. On disk it looks like a pending retry, so
+  /// `pruneDisposition` calls it `.retryable` and keeps it for good.
+  func testByteCapDeletesArchiveWhoseRetriesAreExhausted() throws {
+    let fixture = try makeDetectorFixture(guid: "synthetic-guid-exhausted")
+    let detector = try fixture.makeDetector()
+    let script = try makeScript("recover-crash.sh", body: "#!/usr/bin/env bash\nexit 3\n")
+    var tick: TimeInterval = 1_800_000_000
+    let processor = makeProcessor(detector: detector, script: script, keepFailedSnapshots: true) {
+      tick += 60
+      return Date(timeIntervalSince1970: tick)
+    }
+    var outcomes: [RetractionEventProcessor.Outcome] = []
+    for _ in 0..<5 {
+      outcomes += try runDetectCycle(detector: detector, processor: processor)
+    }
+    guard case let .terminal(exhausted, slimmed) = outcomes.last else {
+      return XCTFail("expected a terminal outcome, got \(outcomes)")
+    }
+    XCTAssertFalse(slimmed)
+    XCTAssertEqual(try detector.detect(), [], "the event is retired: nothing will ever retry it")
+
+    // A newer archive, so the exhausted one is not the always-kept newest.
+    let newer = archivesDir.appendingPathComponent("2099-01-01T000000Z-9", isDirectory: true)
+    try FileManager.default.createDirectory(at: newer, withIntermediateDirectories: true)
+    let pipeline = ArchivePipeline(
+      liveMessagesDir: root.appendingPathComponent("unused", isDirectory: true),
+      archivesDir: archivesDir,
+      recoverScriptURL: script,
+      maxArchiveBytes: 50 * 1_048_576,
+      allocatedSizeProbe: { url in
+        FileManager.default.fileExists(atPath: url.appendingPathComponent("chat.db").path)
+          ? 100 * 1_048_576 : 10_000
+      },
+      freeSpaceProbe: { _ in nil }
+    )
+    try pipeline.pruneArchives()
+
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: exhausted.path),
+      "a finished failure is deletable by the byte cap, as before #228"
+    )
+  }
+
   func testRetryKeepsChatDBUntilTheFinalAttempt() throws {
     let fixture = try makeDetectorFixture(guid: "synthetic-guid-pending")
     let detector = try fixture.makeDetector()
