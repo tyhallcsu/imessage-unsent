@@ -9,13 +9,20 @@ everything** — this file is a lead, not a fact.
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
+## Status 2026-12-29 (morning) — v0.6.7 released and installed
+
+- **#245 (`6447443`):** `Version.swift` → 0.6.7. GitHub macOS jobs queued; local gate on the PR head: bats 0 failures, daemon 301 tests 0 failures. Tag `v0.6.7`; release run 52490913374 green first try; published 09:29Z as Latest with 6 assets. Ad-hoc signed.
+- **v0.6.7 vs v0.6.6:** #242 (pid start-time check before kill/killpg, D-12 closed) and #243 (latency test, test only).
+- **Installed here:** daemon from the `v0.6.7` tag; app from the release zip (sha256 OK, 0.6.7); 0.6.6 app moved to the session scratchpad. Full Disk Access: the first toggle again did not save (TCC `auth_value=0` for the new cdhash); granted 09:56:21Z after re-enabling with authentication and reopening System Settings. Daemon restarted 09:56:28Z, `version=0.6.7`, 0 permission errors; `make doctor` no WARN/FAIL.
+- **Note for next install:** after `make daemon-install`, check `auth_value` in `/Library/Application Support/com.apple.TCC/TCC.db` (`service='kTCCServiceSystemPolicyAllFiles'`, client = the imu-watcher path); `2` = allowed. A toggle without the password/Touch ID prompt does not save.
+
 ## Status 2026-12-29 (later) — D-12 closed, latency test reliable (unreleased)
 
 - **#242 (`df129b4`), audit D-12 pid-reuse half:** Foundation reaps the child before `isRunning`/`terminationHandler` change (153/200 probes saw the pid gone while `isRunning` was still true), so no in-process flag can prove a pid is ours. The runner now records the child's start time (`proc_pidinfo`) after `run()` and signals only while the pid is alive, not a zombie, same start time and still our child; `killpg` only while the leader passes that check or the group still has live members in our session. New `Signaller` seam; 5 tests. Residual: microseconds between check and signal. D-12 marked fixed in `docs/V0.5-AUDIT-REPORT.md`.
 - **#243 (`bd05b2a`), latency test flake (roadmap 65):** the old test counted spawning `/usr/bin/sqlite3` (65–291 ms) as detection latency. Now an in-process insert, median of 5 samples, 500 ms limit unchanged, no load-based skip. Still fails with FSEvents off (963–1123 ms) or a 0.5 s coalesce window. Review fixer made a no-detection case fail instead of trapping.
 - **Gate:** #242 CI green. #243 daemon job queued; local gate on main + #243: bats 92/92, 5 full daemon runs 301 tests, 0 unexpected failures.
 - **Open lead (not proven):** with a writer holding the DB connection open, FSEvents reported none of the WAL writes in the #243 test, so every detection waited for the 1 s poll. Messages keeps `chat.db-wal` open, so real detection is probably mostly poll-driven. Worth measuring on a real unsend before changing FSWatcher.
-- Both are on `main` after v0.6.6, unreleased.
+- Both shipped in v0.6.7.
 
 ## Status 2026-12-29 — v0.6.6 released and installed
 
