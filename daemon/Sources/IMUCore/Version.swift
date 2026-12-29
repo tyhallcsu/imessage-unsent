@@ -1,6 +1,6 @@
 import Foundation
 
-public let imuDaemonVersion = "0.6.5"
+public let imuDaemonVersion = "0.6.6"
 
 /// Returns the user's home directory honoring the `HOME` environment variable
 /// when present. `FileManager.default.homeDirectoryForCurrentUser` reads from
