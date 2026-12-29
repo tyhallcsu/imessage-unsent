@@ -9,11 +9,18 @@ everything** — this file is a lead, not a fact.
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
+## Status 2026-12-29 — v0.6.6 released and installed
+
+- **#239 (`5511e80`), found while gating the release:** two `FirstRunSeedingTests` timed out (~130 s each) in the full daemon suite at host load 140–270, passing alone in 6 s. Root cause (worker imu-seedhang): `BoundedProcessRunner` waited with `Process.waitUntilExit()` on a GCD thread, which under heavy load sometimes never returned although the child had exited (`isRunning == false`); the run then sat out the 120 s timeout and was reported as `script_error`. Present since #120, not caused by #236. Fix: exit is signalled by `terminationHandler` (set before `run()`), waited in 50 ms slices that also check `isRunning`. 5 full runs 296/0 after the fix (load 72–148; the hang was seen only at 170+).
+- **#238 (`7da90df`):** `Version.swift` → 0.6.6. GitHub cancelled its macOS jobs; local gate on main + bump: bats 92/92, daemon 296 tests 0 failures twice. Tag `v0.6.6`; release run 52467591552 (macOS job cancelled once for runner capacity, re-run green); published 07:18Z as Latest with 6 assets. Ad-hoc signed.
+- **v0.6.6 vs v0.6.5:** #236 (kill the hung script's whole process group on timeout) and #239 (never miss a finished script's exit).
+- **Installed here:** `make daemon-install` from the `v0.6.6` tag; app replaced with the release zip (sha256 OK, 0.6.6). The 0.6.5 app was moved to the session scratchpad. **Full Disk Access needs re-toggling** for the new `imu-watcher` binary (until then the log shows `authorization denied`).
+
 ## Status 2026-12-28 (evening) — v0.6.5 released and installed
 
 - **#234 (`f42d257`):** `Version.swift` → 0.6.5. Tag `v0.6.5` pushed; Release workflow green; published 00:31Z (2026-12-29) as Latest with 6 assets. Still ad-hoc signed (no Apple signing secrets).
 - **Installed here:** `make daemon-install` from the `v0.6.5` tag; menu-bar app replaced with the release zip (sha256 OK, 0.6.5). The previous app (`0.6.4-main.137fd79`, built by another session) was moved to the session scratchpad, not deleted. User re-toggled Full Disk Access; daemon restarted 00:45:01Z, `version=0.6.5`, 0 permission errors since. `make doctor`: all PASS except `disk.free` (10.8 GB, under 15 GB).
-- **Known flake:** `BoundedProcessRunnerTests.testHangingChildTimesOutIsKilledAndRunnerStaysUsable` (and once `ArchivePipelineTests.testArchivePipelineTimesOutHungRecoveryAndReportsScriptError`) fails about 3 runs in 5 at host load 300–500: the hung script's `done` marker appears after 3–5 s, so the child outlives the kill. Unrelated to the version bump (identical code on main). **Fixed by #236 (`38a8941`):** `Process.terminate()` signalled the whole process group, so `sleep` could die first and bash ran its next line; the runner now SIGTERMs the script pid, then SIGKILLs the group after the grace period (also kills grandchildren that ignore SIGTERM). 20/20 on both tests. Unreleased; ships in the next release.
+- **Known flake:** `BoundedProcessRunnerTests.testHangingChildTimesOutIsKilledAndRunnerStaysUsable` (and once `ArchivePipelineTests.testArchivePipelineTimesOutHungRecoveryAndReportsScriptError`) fails about 3 runs in 5 at host load 300–500: the hung script's `done` marker appears after 3–5 s, so the child outlives the kill. Unrelated to the version bump (identical code on main). **Fixed by #236 (`38a8941`):** `Process.terminate()` signalled the whole process group, so `sleep` could die first and bash ran its next line; the runner now SIGTERMs the script pid, then SIGKILLs the group after the grace period (also kills grandchildren that ignore SIGTERM). 20/20 on both tests. Shipped in v0.6.6.
 
 ## Status 2026-12-28 — audit fixes, re-run recovery, deterministic fixtures
 
