@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import IMUCore
 
@@ -370,6 +371,16 @@ final class RetractionDetectorTests: XCTestCase {
     XCTAssertEqual(loaded.attemptCounts, [:])
   }
 
+  /// Median of several WAL-write → detect() round trips, not one sample.
+  ///
+  /// Scheduler noise only ever adds latency, so one slow sample on a loaded
+  /// host (seen: 542 / 607 ms at load 150-300) says nothing about the
+  /// product. The median still fails on real regressions: FSEvents not
+  /// delivering leaves only the 1 Hz poll, which phase-locks every attempt
+  /// after the first to ~1 s (measured: 963-1123 ms); a longer coalesce or a
+  /// slower detect() shifts every sample. The write happens in-process so the
+  /// clock starts at the WAL write itself, not at a `/usr/bin/sqlite3`
+  /// fork/exec (~65 ms idle, far more under load) that the old timing included.
   func testWatcherToDetectorLatencyIsUnderFiveHundredMilliseconds() throws {
     let fixture = try makeDetectorFixture()
     defer {
@@ -381,23 +392,31 @@ final class RetractionDetectorTests: XCTestCase {
       stateStore: DetectorStateStore(url: fixture.stateURL),
       now: detectorTestNow
     )
-    let callbackFired = expectation(description: "detector fires after WAL write")
+    let attempts = 5
     let lock = NSLock()
-    var detectedEvents: [RetractionDetected] = []
-    var latencyMS = 0.0
+    var expectedGUID = ""
     var startedAt = Date()
+    var callbackFired: XCTestExpectation?
+    var entryMS: [Double] = []
+    var totalMS: [Double] = []
     let watcher = FSWatcher(walURL: fixture.walURL, coalesceInterval: 0.05) { _ in
+      let entered = Date()
       do {
         let events = try detector.detect()
+        let detected = Date()
         guard !events.isEmpty else {
           return
         }
         try detector.markProcessed(events)
         lock.withLock {
-          detectedEvents = events
-          latencyMS = Date().timeIntervalSince(startedAt) * 1000
+          guard events.contains(where: { $0.guid == expectedGUID }) else {
+            return
+          }
+          entryMS.append(entered.timeIntervalSince(startedAt) * 1000)
+          totalMS.append(detected.timeIntervalSince(startedAt) * 1000)
+          callbackFired?.fulfill()
+          callbackFired = nil
         }
-        callbackFired.fulfill()
       } catch {
         XCTFail("detector callback failed: \(error)")
       }
@@ -408,18 +427,34 @@ final class RetractionDetectorTests: XCTestCase {
       watcher.stop()
     }
 
-    startedAt = Date()
-    try insertRetraction(
-      into: fixture.chatDBURL,
-      guid: "synthetic-guid-latency",
-      handleID: 1,
-      dateEdited: appleEpochNanoseconds()
-    )
+    for attempt in 0..<attempts {
+      let fired = expectation(description: "detector fires after WAL write \(attempt)")
+      let guid = "synthetic-guid-latency-\(attempt)"
+      lock.withLock {
+        expectedGUID = guid
+        callbackFired = fired
+        startedAt = Date()
+      }
+      try insertRetractionInProcess(
+        into: fixture.chatDBURL,
+        guid: guid,
+        handleID: 1,
+        dateEdited: appleEpochNanoseconds()
+      )
+      wait(for: [fired], timeout: 2)
+    }
 
-    wait(for: [callbackFired], timeout: 2)
     lock.withLock {
-      XCTAssertEqual(detectedEvents.first?.guid, "synthetic-guid-latency")
-      XCTAssertLessThan(latencyMS, 500)
+      XCTAssertEqual(totalMS.count, attempts, "every WAL write must be detected")
+      guard !totalMS.isEmpty else {
+        return
+      }
+      let median = totalMS.sorted()[totalMS.count / 2]
+      let summary = zip(entryMS, totalMS)
+        .map { String(format: "%.0f/%.0f", $0, $1) }
+        .joined(separator: " ")
+      print("watcher→detector latency ms (handler entry/detected): \(summary)")
+      XCTAssertLessThan(median, 500, "median WAL-write→detect latency; samples: \(summary)")
     }
   }
 
@@ -681,5 +716,39 @@ private enum SQLiteTestError: Error, LocalizedError {
     case let .commandFailed(message):
       return "sqlite test command failed: \(message)"
     }
+  }
+}
+
+/// Inserts a retraction row from this process, so a latency clock can start
+/// at the write rather than at a child-process launch. The connection is
+/// closed before returning, as the `/usr/bin/sqlite3` helper's was: with the
+/// writer held open, FSEvents reported none of the WAL writes here and every
+/// sample fell through to the 1 Hz poll.
+private func insertRetractionInProcess(
+  into chatDBURL: URL,
+  guid: String,
+  handleID: Int64,
+  dateEdited: Int64
+) throws {
+  var database: OpaquePointer?
+  defer {
+    sqlite3_close(database)
+  }
+  guard sqlite3_open(chatDBURL.path, &database) == SQLITE_OK else {
+    let message = database.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+    throw SQLiteTestError.commandFailed(message)
+  }
+
+  let sql = """
+  PRAGMA journal_mode=WAL;
+  PRAGMA wal_autocheckpoint=0;
+  INSERT INTO message (guid, handle_id, date_edited, is_empty, is_from_me)
+  VALUES ('\(guid)', \(handleID), \(dateEdited), 1, 0);
+  """
+  var error: UnsafeMutablePointer<CChar>?
+  guard sqlite3_exec(database, sql, nil, nil, &error) == SQLITE_OK else {
+    let message = error.map { String(cString: $0) } ?? "exec failed"
+    sqlite3_free(error)
+    throw SQLiteTestError.commandFailed(message)
   }
 }
