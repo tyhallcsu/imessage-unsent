@@ -94,8 +94,9 @@ final class SubprocessOutputDrain {
 /// 1. **No pipe deadlock (F-H1):** stdout and stderr are drained concurrently
 ///    with the wait, each bounded by `outputByteCap`.
 /// 2. **Bounded runtime (F-H2):** the child is given `timeout` seconds, then
-///    escalated SIGTERM → `terminationGrace` → SIGKILL, and reaped (best-effort)
-///    before returning.
+///    sent SIGTERM, given `terminationGrace`, and its whole process group is
+///    SIGKILLed — so no grandchild outlives the timeout — and reaped
+///    (best-effort) before returning.
 ///
 /// The runner is reusable and safe to call repeatedly on a serial queue: a hung
 /// or chatty child can never leave the caller's queue blocked, so the watcher
@@ -169,16 +170,32 @@ struct BoundedProcessRunner {
       exited.signal()
     }
 
+    // Foundation spawns the child as the leader of its own process group, so
+    // the group is the child plus every descendant that didn't setsid/setpgid.
+    // Captured now, while the pid is certainly ours.
+    let pid = process.processIdentifier
+    let group = Self.ownProcessGroup(of: pid)
+
     var timedOut = false
     if exited.wait(timeout: .now() + timeout) == .timedOut {
       timedOut = true
-      process.terminate() // SIGTERM
-      if exited.wait(timeout: .now() + terminationGrace) == .timedOut {
-        kill(process.processIdentifier, SIGKILL)
-        // Bounded final reap: even a briefly-unkillable (D-state) child can't
-        // hang us — we return and the background waiter releases when it dies.
-        _ = exited.wait(timeout: .now() + terminationGrace)
+      // SIGTERM the script itself, not the group. `Process.terminate()`
+      // signals the whole group, which races: when a foreground `sleep` dies
+      // of it first, bash returns from wait4 and runs its next command instead
+      // of dying. A pid-only SIGTERM reliably kills a default-disposition bash.
+      kill(pid, SIGTERM)
+      let leaderExited = exited.wait(timeout: .now() + terminationGrace) == .success
+      // Then SIGKILL the whole group, leader included if it trapped SIGTERM.
+      // Without this, grandchildren (a hung `python3`, a `sleep`) outlive the
+      // timeout as orphans — and one that ignores SIGTERM lives forever.
+      if let group {
+        killpg(group, SIGKILL)
+      } else if !leaderExited {
+        kill(pid, SIGKILL)
       }
+      // Bounded final reap: even a briefly-unkillable (D-state) child can't
+      // hang us — we return and the background waiter releases when it dies.
+      _ = exited.wait(timeout: .now() + terminationGrace)
     }
 
     let (outData, outTruncated) = stdoutDrain.collect(timeout: terminationGrace)
@@ -192,5 +209,14 @@ struct BoundedProcessRunner {
       stdoutTruncated: outTruncated,
       stderrTruncated: errTruncated
     )
+  }
+
+  /// The child's process group, only if the child leads a group of its own.
+  /// Never returns our own group: `killpg` on it would kill the daemon (or
+  /// the test runner) along with the child.
+  static func ownProcessGroup(of pid: pid_t) -> pid_t? {
+    let group = getpgid(pid)
+    guard group > 1, group == pid, group != getpgrp() else { return nil }
+    return group
   }
 }
