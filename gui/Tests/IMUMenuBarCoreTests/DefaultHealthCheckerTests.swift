@@ -467,13 +467,104 @@ final class DefaultHealthCheckerTests: XCTestCase {
     XCTAssertEqual(env.versionProbe.probedBinaries, [env.paths.daemonBinary.path])
   }
 
-  func testDaemonVersion_sameOrNewer_isPass() async {
-    for installed in ["0.6.2", "0.6.3", "1.0.0", "v0.6.2"] {
+  func testDaemonVersion_same_isPass() async {
+    for installed in ["0.6.2", "v0.6.2", "0.6.2-rc1"] {
       let env = TestEnvironment.allHealthy(expectedDaemonVersion: "0.6.2")
       env.versionProbe.result = .version(installed)
       let checks = await env.checker.runAll()
       let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
       XCTAssertEqual(row.severity, .pass, "installed \(installed)")
+    }
+  }
+
+  func testDaemonVersion_newerDaemon_isWarn_withInstallAppRemediation() async {
+    for installed in ["0.6.3", "1.0.0"] {
+      let env = TestEnvironment.allHealthy(expectedDaemonVersion: "0.6.2")
+      env.versionProbe.result = .version(installed)
+      let checks = await env.checker.runAll()
+      let row = try! XCTUnwrap(checks.first { $0.id == "daemon.version" })
+      XCTAssertEqual(row.severity, .warn, "installed \(installed)")
+      XCTAssertTrue(row.summary.contains("app (v0.6.2) is older"), row.summary)
+      XCTAssertTrue(row.remediation?.contains("Install the app from the latest release") ?? false)
+      XCTAssertFalse(row.remediation?.contains("make daemon-install") ?? true)
+      XCTAssertEqual(row.remediationURL, GitHubReleaseFetcher.releasesPageURL)
+    }
+  }
+
+  func testDaemonVersion_devSuffixedApp_comparesBaseVersion() async {
+    let env = TestEnvironment.allHealthy(expectedDaemonVersion: "0.6.8-main.137fd79")
+    env.versionProbe.result = .version("0.6.8")
+    let checks = await env.checker.runAll()
+    XCTAssertEqual(checks.first { $0.id == "daemon.version" }?.severity, .pass)
+  }
+
+  func testDaemonVersion_probedOncePerRun() async {
+    let env = TestEnvironment.allHealthy()
+    env.latest.snapshot = .known(Self.release063, checkedAt: Date(timeIntervalSince1970: 0))
+    _ = await env.checker.runAll()
+    XCTAssertEqual(env.versionProbe.probedBinaries.count, 1)
+  }
+
+  // MARK: Latest release (app.latest)
+
+  static let release063 = ReleaseInfo(
+    tagName: "v0.6.3",
+    htmlURL: URL(string: "https://github.com/tyhallcsu/imessage-unsent/releases/tag/v0.6.3")!
+  )
+  static let release062 = ReleaseInfo(
+    tagName: "v0.6.2",
+    htmlURL: URL(string: "https://github.com/tyhallcsu/imessage-unsent/releases/tag/v0.6.2")!
+  )
+
+  private func latestRow(_ env: TestEnvironment) async -> HealthCheck {
+    let checks = await env.checker.runAll()
+    return try! XCTUnwrap(checks.first { $0.id == "app.latest" })
+  }
+
+  func testLatest_appAndDaemonAtLatest_isPass() async {
+    let env = TestEnvironment.allHealthy()
+    env.latest.snapshot = .known(Self.release062, checkedAt: Date(timeIntervalSince1970: 0))
+    let row = await latestRow(env)
+    XCTAssertEqual(row.severity, .pass)
+    XCTAssertTrue(row.summary.contains("v0.6.2"), row.summary)
+  }
+
+  func testLatest_newerRelease_isWarn_withReleaseLink() async {
+    let env = TestEnvironment.allHealthy()
+    env.latest.snapshot = .known(Self.release063, checkedAt: Date(timeIntervalSince1970: 0))
+    let row = await latestRow(env)
+    XCTAssertEqual(row.severity, .warn)
+    XCTAssertEqual(row.summary, "v0.6.3 is available")
+    XCTAssertEqual(row.remediationURL, Self.release063.htmlURL)
+    XCTAssertTrue(row.detail?.contains("app v0.6.2") ?? false, row.detail ?? "")
+    XCTAssertTrue(row.detail?.contains("daemon v0.6.2") ?? false, row.detail ?? "")
+  }
+
+  func testLatest_onlyDaemonBehind_isWarn() async {
+    let env = TestEnvironment.allHealthy(expectedDaemonVersion: "0.6.3", appVersion: "0.6.3")
+    env.versionProbe.result = .version("0.6.2")
+    env.latest.snapshot = .known(Self.release063, checkedAt: Date(timeIntervalSince1970: 0))
+    let row = await latestRow(env)
+    XCTAssertEqual(row.severity, .warn)
+    XCTAssertTrue(row.detail?.contains("daemon v0.6.2") ?? false)
+    XCTAssertFalse(row.detail?.contains("app v") ?? true)
+  }
+
+  func testLatest_devBuild_isInfo() async {
+    let env = TestEnvironment.allHealthy(expectedDaemonVersion: nil, appVersion: "dev")
+    env.latest.snapshot = .known(Self.release062, checkedAt: Date(timeIntervalSince1970: 0))
+    let row = await latestRow(env)
+    XCTAssertEqual(row.severity, .info)
+    XCTAssertTrue(row.summary.contains("dev build"), row.summary)
+  }
+
+  func testLatest_neverCheckedDisabledOffline_areInfo() async {
+    for snapshot in [LatestReleaseSnapshot.neverChecked, .disabled, .unavailable("GitHub could not be reached (offline?)")] {
+      let env = TestEnvironment.allHealthy()
+      env.latest.snapshot = snapshot
+      let row = await latestRow(env)
+      XCTAssertEqual(row.severity, .info, "\(snapshot)")
+      XCTAssertNil(row.remediationURL)
     }
   }
 
@@ -534,6 +625,7 @@ private final class TestEnvironment {
   let launchctl: StubLaunchctlProbe
   let storage: StubStorageProbe
   let versionProbe: StubDaemonVersionProbe
+  let latest: StubLatestRelease
   private let configHolder: ConfigHolder
   let checker: DefaultHealthChecker
 
@@ -550,6 +642,7 @@ private final class TestEnvironment {
     launchctl: StubLaunchctlProbe,
     initialConfig: SettingsConfig?,
     expectedDaemonVersion: String?,
+    appVersion: String,
     thresholds: StorageThresholds = .defaults
   ) {
     self.paths = paths
@@ -559,6 +652,8 @@ private final class TestEnvironment {
     self.launchctl = launchctl
     let storage = StubStorageProbe()
     let versionProbe = StubDaemonVersionProbe()
+    let latest = StubLatestRelease()
+    self.latest = latest
     self.storage = storage
     self.versionProbe = versionProbe
     let holder = ConfigHolder(initialConfig)
@@ -574,12 +669,15 @@ private final class TestEnvironment {
       storage: storage,
       daemonVersionProbe: versionProbe,
       expectedDaemonVersion: expectedDaemonVersion,
-      thresholds: thresholds
+      thresholds: thresholds,
+      latestRelease: latest,
+      appVersion: appVersion
     )
   }
 
   static func allHealthy(
     expectedDaemonVersion: String? = "0.6.2",
+    appVersion: String = "0.6.2",
     thresholds: StorageThresholds = .defaults
   ) -> TestEnvironment {
     let home = URL(fileURLWithPath: "/Users/test", isDirectory: true)
@@ -639,9 +737,16 @@ private final class TestEnvironment {
       launchctl: launchctl,
       initialConfig: SettingsConfig(),
       expectedDaemonVersion: expectedDaemonVersion,
+      appVersion: appVersion,
       thresholds: thresholds
     )
   }
+}
+
+final class StubLatestRelease: LatestReleaseProviding {
+  var snapshot: LatestReleaseSnapshot = .neverChecked
+
+  func latestRelease() async -> LatestReleaseSnapshot { snapshot }
 }
 
 private final class StubStorageProbe: StorageProbing {

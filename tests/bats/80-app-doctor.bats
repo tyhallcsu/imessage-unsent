@@ -74,14 +74,26 @@ _fake_watcher() {
   [[ "$output" == *"make daemon-install"*"Full Disk Access"* ]]
 }
 
-@test "app_doctor.sh passes daemon.version for equal or newer daemons" {
+@test "app_doctor.sh passes daemon.version for an equal daemon" {
+  fake_home="$(imu_test_root)"
+  _fake_watcher "$fake_home" 'echo 0.10.0'
+
+  HOME="$fake_home" IMU_DOCTOR_EXPECTED_DAEMON_VERSION=v0.10 run "$REPO_DIR/scripts/app_doctor.sh"
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[PASS] daemon.version"* ]]
+}
+
+@test "app_doctor.sh warns when the installed daemon is newer than expected" {
   fake_home="$(imu_test_root)"
   _fake_watcher "$fake_home" 'echo 0.10.0'
 
   HOME="$fake_home" IMU_DOCTOR_EXPECTED_DAEMON_VERSION=0.9.1 run "$REPO_DIR/scripts/app_doctor.sh"
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"[PASS] daemon.version"* ]]
+  [[ "$output" == *"[WARN] daemon.version"* ]]
+  [[ "$output" == *"v0.10.0 is newer than v0.9.1"* ]]
+  [[ "$output" == *"latest release"* ]]
 }
 
 @test "app_doctor.sh defaults the expected version to the repo's imuDaemonVersion" {

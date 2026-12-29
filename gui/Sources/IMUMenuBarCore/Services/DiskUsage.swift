@@ -202,13 +202,22 @@ public enum DaemonVersion {
     return numbers
   }
 
+  /// Orders two versions numerically, padding the shorter with zeros
+  /// ("0.6" == "0.6.0"). Suffixed dev builds ("0.6.4-main.137fd79") compare
+  /// as their base version. Nil when either side is not a parseable version
+  /// (e.g. a bare `dev` build).
+  public static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult? {
+    guard let left = parse(lhs), let right = parse(rhs) else { return nil }
+    let width = max(left.count, right.count)
+    let paddedLeft = left + Array(repeating: 0, count: width - left.count)
+    let paddedRight = right + Array(repeating: 0, count: width - right.count)
+    if paddedLeft == paddedRight { return .orderedSame }
+    return paddedLeft.lexicographicallyPrecedes(paddedRight) ? .orderedAscending : .orderedDescending
+  }
+
   /// True when `installed` is strictly older than `expected`. Nil when
   /// either side is not a parseable version (e.g. a `dev` build).
   public static func isOlder(_ installed: String, than expected: String) -> Bool? {
-    guard let lhs = parse(installed), let rhs = parse(expected) else { return nil }
-    let width = max(lhs.count, rhs.count)
-    let left = lhs + Array(repeating: 0, count: width - lhs.count)
-    let right = rhs + Array(repeating: 0, count: width - rhs.count)
-    return left.lexicographicallyPrecedes(right)
+    compare(installed, expected).map { $0 == .orderedAscending }
   }
 }

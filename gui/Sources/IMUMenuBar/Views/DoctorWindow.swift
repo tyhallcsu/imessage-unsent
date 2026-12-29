@@ -5,9 +5,12 @@ import SwiftUI
 struct DoctorWindow: View {
   @StateObject private var model: HealthCheckModel
 
-  init() {
+  init(updateChecker: UpdateChecker) {
     let client = DaemonControlClient()
-    let checker = DefaultHealthChecker(daemon: client)
+    let checker = DefaultHealthChecker(
+      daemon: client,
+      latestRelease: CachedLatestReleaseProvider(checker: updateChecker)
+    )
     _model = StateObject(wrappedValue: HealthCheckModel(checker: checker))
   }
 
