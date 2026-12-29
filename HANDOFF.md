@@ -9,6 +9,12 @@ everything** — this file is a lead, not a fact.
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
+## Status 2026-12-29 (midday) — detection no longer poll-driven (#247, unreleased)
+
+- **#247 (`fc73fe0`), roadmap 73:** real unsend detection was poll-driven. FSEvents reports a content change only when the writing fd closes; Messages keeps one SQLite connection (and its `chat.db-wal` fd) open, so FSEvents saw 0/50 synthetic open-writer writes in every variant. A kqueue vnode source (`DispatchSource.makeFileSystemObjectSource`, `.write/.extend/.attrib/.delete/.rename/.revoke`) on the WAL caught 50/50 (median 1 ms); the 1 Hz poll alone has median 498 ms. FSWatcher now uses the kqueue watch as the primary signal, re-arms it when the WAL is replaced, and keeps FSEvents and the 1 Hz poll. Expected daemon detection ~250 ms (coalesce delay) instead of 0.75–1.25 s. 4 new tests (open-writer median < 300 ms; poll-only fallback; rename-over re-arm; truncation). CLAUDE.md gotcha and `docs/architecture.md` updated.
+- **Gate:** review PASS; GitHub daemon job green; bats 92/92 locally (GitHub bats queued).
+- **Not yet verified on real Messages:** needs a release + install + Full Disk Access toggle, then one real unsend.
+
 ## Status 2026-12-29 (morning) — v0.6.7 released and installed
 
 - **#245 (`6447443`):** `Version.swift` → 0.6.7. GitHub macOS jobs queued; local gate on the PR head: bats 0 failures, daemon 301 tests 0 failures. Tag `v0.6.7`; release run 52490913374 green first try; published 09:29Z as Latest with 6 assets. Ad-hoc signed.
