@@ -446,6 +446,9 @@ final class RetractionDetectorTests: XCTestCase {
 
     lock.withLock {
       XCTAssertEqual(totalMS.count, attempts, "every WAL write must be detected")
+      guard !totalMS.isEmpty else {
+        return
+      }
       let median = totalMS.sorted()[totalMS.count / 2]
       let summary = zip(entryMS, totalMS)
         .map { String(format: "%.0f/%.0f", $0, $1) }
