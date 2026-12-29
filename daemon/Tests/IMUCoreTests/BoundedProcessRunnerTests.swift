@@ -261,6 +261,87 @@ final class BoundedProcessRunnerTests: XCTestCase {
     XCTAssertTrue(process.isRunning)
   }
 
+  // MARK: - pid reuse (D-12): never signal a pid that is no longer our child
+
+  func testChildThatAlreadyExitedIsNeverSignalled() throws {
+    // Foundation reaps the child before `isRunning` flips, so after exit the
+    // pid is free for reuse. Neither the pid nor its group may be signalled.
+    let (process, child) = try launchSleeper()
+    process.terminate()
+    process.waitUntilExit()
+    let recorder = SignalRecorder()
+
+    XCTAssertFalse(BoundedProcessRunner.signalChild(child, SIGTERM, signaller: recorder.signaller))
+    XCTAssertFalse(BoundedProcessRunner.signalChild(child, SIGKILL, signaller: recorder.signaller))
+    XCTAssertFalse(BoundedProcessRunner.signalGroup(child.pid, of: child, SIGKILL, signaller: recorder.signaller))
+    XCTAssertEqual(recorder.calls, [])
+  }
+
+  func testPidNowNamingAnotherProcessIsNeverSignalled() throws {
+    let (process, child) = try launchSleeper()
+    defer {
+      process.terminate()
+      process.waitUntilExit()
+    }
+    let recorder = SignalRecorder()
+    // Same pid, different start time: what a reused pid looks like.
+    let reused = ChildIdentity(pid: child.pid, startSeconds: child.startSeconds - 1, startMicroseconds: 0)
+    XCTAssertFalse(BoundedProcessRunner.signalChild(reused, SIGTERM, signaller: recorder.signaller))
+    // A live process that is not our child (here, ourselves).
+    let notOurChild = try XCTUnwrap(ChildIdentity.capture(pid: getpid()))
+    XCTAssertFalse(BoundedProcessRunner.signalChild(notOurChild, SIGTERM, signaller: recorder.signaller))
+    XCTAssertFalse(BoundedProcessRunner.signalChild(nil, SIGTERM, signaller: recorder.signaller))
+    XCTAssertEqual(recorder.calls, [])
+    XCTAssertTrue(process.isRunning)
+  }
+
+  func testLiveChildAndItsGroupAreSignalled() throws {
+    let (process, child) = try launchSleeper()
+    defer {
+      process.terminate()
+      process.waitUntilExit()
+    }
+    let recorder = SignalRecorder()
+
+    XCTAssertTrue(BoundedProcessRunner.signalChild(child, 0, signaller: recorder.signaller))
+    XCTAssertTrue(BoundedProcessRunner.signalGroup(child.pid, of: child, 0, signaller: recorder.signaller))
+    XCTAssertEqual(recorder.calls, [.pid(child.pid, 0), .group(child.pid, 0)])
+  }
+
+  func testTimeoutSignalsOnlyTheChildItLaunched() throws {
+    let recorder = SignalRecorder(forwardToSystem: true)
+    let script = try makeScript(
+      "hang-recorded.sh",
+      """
+      #!/usr/bin/env bash
+      sleep 10
+      """
+    )
+    let runner = BoundedProcessRunner(timeout: 0.5, terminationGrace: 0.5, outputByteCap: 1024, signaller: recorder.signaller)
+
+    let result = runner.run(executableURL: script, arguments: [])
+
+    XCTAssertEqual(result.outcome, .timedOut)
+    guard case let .pid(pid, firstSignal)? = recorder.calls.first else {
+      return XCTFail("expected a pid SIGTERM first, got \(recorder.calls)")
+    }
+    XCTAssertEqual(firstSignal, SIGTERM)
+    // Normally bash dies of SIGTERM and its `sleep` keeps the group alive, so
+    // the group SIGKILL follows. On a loaded host bash may die before forking
+    // `sleep`, leaving no group to kill. Either way nothing else is signalled.
+    for call in recorder.calls {
+      XCTAssertTrue(call == .pid(pid, SIGTERM) || call == .group(pid, SIGKILL), "unexpected \(call)")
+    }
+  }
+
+  func testCleanExitSendsNoSignal() throws {
+    let recorder = SignalRecorder()
+    let runner = BoundedProcessRunner(timeout: 10, terminationGrace: 0.5, outputByteCap: 1024, signaller: recorder.signaller)
+    let result = runner.run(executableURL: URL(fileURLWithPath: "/usr/bin/true"), arguments: [])
+    XCTAssertEqual(result.outcome, .exited(code: 0))
+    XCTAssertEqual(recorder.calls, [])
+  }
+
   // MARK: - launch failure
 
   func testLaunchFailureIsReported() {
@@ -274,6 +355,17 @@ final class BoundedProcessRunnerTests: XCTestCase {
   }
 
   // MARK: - helpers
+
+  /// A `sleep 30` launched the way the runner launches children, plus its identity.
+  private func launchSleeper() throws -> (Process, ChildIdentity) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    process.arguments = ["30"]
+    try process.run()
+    let child = try XCTUnwrap(ChildIdentity.capture(pid: process.processIdentifier))
+    XCTAssertEqual(BoundedProcessRunner.ownProcessGroup(of: child.pid), child.pid)
+    return (process, child)
+  }
 
   private func makeScript(_ name: String, _ body: String) throws -> URL {
     let url = scratch.appendingPathComponent(name, isDirectory: false)
@@ -293,5 +385,46 @@ final class BoundedProcessRunnerTests: XCTestCase {
       usleep(50_000)
     } while Date() < deadline
     return false
+  }
+}
+
+/// Records every signal the runner would send; optionally sends it too.
+private final class SignalRecorder {
+  enum Call: Equatable {
+    case pid(pid_t, Int32)
+    case group(pid_t, Int32)
+  }
+
+  private let lock = NSLock()
+  private var recorded: [Call] = []
+  private let forwardToSystem: Bool
+
+  init(forwardToSystem: Bool = false) {
+    self.forwardToSystem = forwardToSystem
+  }
+
+  var calls: [Call] {
+    lock.lock()
+    defer { lock.unlock() }
+    return recorded
+  }
+
+  var signaller: BoundedProcessRunner.Signaller {
+    BoundedProcessRunner.Signaller(
+      kill: { pid, sig in
+        self.record(.pid(pid, sig))
+        return self.forwardToSystem ? kill(pid, sig) : 0
+      },
+      killpg: { group, sig in
+        self.record(.group(group, sig))
+        return self.forwardToSystem ? killpg(group, sig) : 0
+      }
+    )
+  }
+
+  private func record(_ call: Call) {
+    lock.lock()
+    recorded.append(call)
+    lock.unlock()
   }
 }

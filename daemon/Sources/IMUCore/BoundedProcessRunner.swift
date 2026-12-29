@@ -119,18 +119,30 @@ struct BoundedProcessRunner {
     let stderrTruncated: Bool
   }
 
+  /// The two signal syscalls, injectable so tests can see exactly what would
+  /// be sent and to whom.
+  struct Signaller {
+    var kill: (pid_t, Int32) -> Int32
+    var killpg: (pid_t, Int32) -> Int32
+
+    static let system = Signaller(kill: { Darwin.kill($0, $1) }, killpg: { Darwin.killpg($0, $1) })
+  }
+
   let timeout: TimeInterval
   let terminationGrace: TimeInterval
   let outputByteCap: Int
+  let signaller: Signaller
 
   init(
     timeout: TimeInterval = 120,
     terminationGrace: TimeInterval = 5,
-    outputByteCap: Int = 4 * 1024 * 1024
+    outputByteCap: Int = 4 * 1024 * 1024,
+    signaller: Signaller = .system
   ) {
     self.timeout = timeout
     self.terminationGrace = terminationGrace
     self.outputByteCap = outputByteCap
+    self.signaller = signaller
   }
 
   func run(executableURL: URL, arguments: [String]) -> Result {
@@ -178,6 +190,7 @@ struct BoundedProcessRunner {
     // Captured now, while the pid is certainly ours.
     let pid = process.processIdentifier
     let group = Self.ownProcessGroup(of: pid)
+    let child = ChildIdentity.capture(pid: pid)
 
     var timedOut = false
     if !Self.waitForExit(process, signal: exited, timeout: timeout) {
@@ -186,15 +199,15 @@ struct BoundedProcessRunner {
       // signals the whole group, which races: when a foreground `sleep` dies
       // of it first, bash returns from wait4 and runs its next command instead
       // of dying. A pid-only SIGTERM reliably kills a default-disposition bash.
-      kill(pid, SIGTERM)
+      Self.signalChild(child, SIGTERM, signaller: signaller)
       let leaderExited = Self.waitForExit(process, signal: exited, timeout: terminationGrace)
       // Then SIGKILL the whole group, leader included if it trapped SIGTERM.
       // Without this, grandchildren (a hung `python3`, a `sleep`) outlive the
       // timeout as orphans — and one that ignores SIGTERM lives forever.
       if let group {
-        killpg(group, SIGKILL)
+        Self.signalGroup(group, of: child, SIGKILL, signaller: signaller)
       } else if !leaderExited {
-        kill(pid, SIGKILL)
+        Self.signalChild(child, SIGKILL, signaller: signaller)
       }
       // Bounded final reap: even a briefly-unkillable (D-state) child can't
       // hang us — we return and Foundation reaps it when it dies.
@@ -229,6 +242,47 @@ struct BoundedProcessRunner {
     return true
   }
 
+  /// Signals the child only while its pid still names the process we launched.
+  ///
+  /// Foundation reaps the child (wait4) *before* `isRunning` turns false and
+  /// before `terminationHandler` runs, so neither can tell us the pid is still
+  /// ours: once reaped it may already belong to an unrelated process. The
+  /// kernel's own record decides instead — same start time, still our child.
+  /// A zombie or reaped child has no such record and is never signalled.
+  @discardableResult
+  static func signalChild(_ child: ChildIdentity?, _ sig: Int32, signaller: Signaller) -> Bool {
+    guard let child, child.isStillLive() else { return false }
+    return signaller.kill(child.pid, sig) == 0
+  }
+
+  /// Signals the child's process group only while it is still that group.
+  ///
+  /// A process-group id can't be handed out as a new pid while any member
+  /// lives (86,928 spawns wrapped the pid space past a leaderless group's id
+  /// and never reused it), so the id stays ours as long as the group has
+  /// members. If our leader is still live the group certainly is. Otherwise
+  /// the group must have live members, all in our session: our child's
+  /// descendants can't leave the session without leaving the group too, and
+  /// a process that reused a freed id from outside our session is refused.
+  @discardableResult
+  static func signalGroup(_ group: pid_t, of child: ChildIdentity?, _ sig: Int32, signaller: Signaller) -> Bool {
+    guard let child, child.pid == group, group > 1, group != getpgrp() else { return false }
+    if !child.isStillLive() {
+      let members = livePids(inGroup: group)
+      let session = getsid(0)
+      guard !members.isEmpty, members.allSatisfy({ getsid($0) == session }) else { return false }
+    }
+    return signaller.killpg(group, sig) == 0
+  }
+
+  /// Live (non-zombie) members of a process group.
+  static func livePids(inGroup group: pid_t) -> [pid_t] {
+    var pids = [pid_t](repeating: 0, count: 256)
+    let bytes = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(group), &pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+    guard bytes > 0 else { return [] }
+    return pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride).filter { $0 > 0 && ChildIdentity.bsdInfo($0) != nil }
+  }
+
   /// The child's process group, only if the child leads a group of its own.
   /// Never returns our own group: `killpg` on it would kill the daemon (or
   /// the test runner) along with the child.
@@ -236,5 +290,38 @@ struct BoundedProcessRunner {
     let group = getpgid(pid)
     guard group > 1, group == pid, group != getpgrp() else { return nil }
     return group
+  }
+}
+
+/// What the kernel knew about the child at launch: enough to tell it apart
+/// from a later process that reuses its pid.
+struct ChildIdentity: Equatable {
+  let pid: pid_t
+  let startSeconds: UInt64
+  let startMicroseconds: UInt64
+
+  /// Read right after `run()`, while Foundation can't yet have reaped it.
+  static func capture(pid: pid_t) -> ChildIdentity? {
+    guard let info = bsdInfo(pid) else { return nil }
+    return ChildIdentity(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec)
+  }
+
+  /// True while the pid still names this exact process, alive and our child.
+  func isStillLive() -> Bool {
+    guard let info = Self.bsdInfo(pid) else { return false }
+    return info.pbi_start_tvsec == startSeconds
+      && info.pbi_start_tvusec == startMicroseconds
+      && pid_t(info.pbi_ppid) == getpid()
+  }
+
+  /// `proc_pidinfo` fails (ESRCH) for zombies and reaped pids alike.
+  static func bsdInfo(_ pid: pid_t) -> proc_bsdinfo? {
+    guard pid > 0 else { return nil }
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_status != UInt32(SZOMB) else {
+      return nil
+    }
+    return info
   }
 }
