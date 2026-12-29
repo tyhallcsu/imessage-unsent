@@ -9,6 +9,14 @@ everything** — this file is a lead, not a fact.
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
+## Status 2026-12-29 (later) — D-12 closed, latency test reliable (unreleased)
+
+- **#242 (`df129b4`), audit D-12 pid-reuse half:** Foundation reaps the child before `isRunning`/`terminationHandler` change (153/200 probes saw the pid gone while `isRunning` was still true), so no in-process flag can prove a pid is ours. The runner now records the child's start time (`proc_pidinfo`) after `run()` and signals only while the pid is alive, not a zombie, same start time and still our child; `killpg` only while the leader passes that check or the group still has live members in our session. New `Signaller` seam; 5 tests. Residual: microseconds between check and signal. D-12 marked fixed in `docs/V0.5-AUDIT-REPORT.md`.
+- **#243 (`bd05b2a`), latency test flake (roadmap 65):** the old test counted spawning `/usr/bin/sqlite3` (65–291 ms) as detection latency. Now an in-process insert, median of 5 samples, 500 ms limit unchanged, no load-based skip. Still fails with FSEvents off (963–1123 ms) or a 0.5 s coalesce window. Review fixer made a no-detection case fail instead of trapping.
+- **Gate:** #242 CI green. #243 daemon job queued; local gate on main + #243: bats 92/92, 5 full daemon runs 301 tests, 0 unexpected failures.
+- **Open lead (not proven):** with a writer holding the DB connection open, FSEvents reported none of the WAL writes in the #243 test, so every detection waited for the 1 s poll. Messages keeps `chat.db-wal` open, so real detection is probably mostly poll-driven. Worth measuring on a real unsend before changing FSWatcher.
+- Both are on `main` after v0.6.6, unreleased.
+
 ## Status 2026-12-29 — v0.6.6 released and installed
 
 - **#239 (`5511e80`), found while gating the release:** two `FirstRunSeedingTests` timed out (~130 s each) in the full daemon suite at host load 140–270, passing alone in 6 s. Root cause (worker imu-seedhang): `BoundedProcessRunner` waited with `Process.waitUntilExit()` on a GCD thread, which under heavy load sometimes never returned although the child had exited (`isRunning == false`); the run then sat out the 120 s timeout and was reported as `script_error`. Present since #120, not caused by #236. Fix: exit is signalled by `terminationHandler` (set before `run()`), waited in 50 ms slices that also check `isRunning`. 5 full runs 296/0 after the fix (load 72–148; the hang was seen only at 170+).
