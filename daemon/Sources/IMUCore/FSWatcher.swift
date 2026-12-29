@@ -23,11 +23,22 @@ public final class FSWatcher {
   private let coalesceInterval: TimeInterval
   private let pollInterval: TimeInterval
   private let enableFSEvents: Bool
+  private let enableVnodeWatch: Bool
   private let handler: ChangeHandler
   private let queue: DispatchQueue
   private var stream: FSEventStreamRef?
   private var pendingCallback: DispatchWorkItem?
   private var pollTimer: DispatchSourceTimer?
+  // kqueue EVFILT_VNODE watch on the WAL file itself — the primary signal.
+  // FSEvents only reports a content change when the writing fd is closed, and
+  // Messages keeps one SQLite connection (one open WAL fd) for its lifetime,
+  // so FSEvents sees none of its WAL writes; the vnode watch fires on every
+  // write(2). Measured against a long-lived writer process (50 writes):
+  // FSEvents 0/50, vnode 50/50 at median 1 ms, 1 Hz poll median 498 ms.
+  // The fd is O_EVTONLY and SQLite takes no POSIX locks on the -wal file, so
+  // holding and closing it cannot drop SQLite's locks in this process.
+  private var vnodeSource: DispatchSourceFileSystemObject?
+  private var vnodeInode: UInt64 = 0
   // `.absent` sentinel = never reported. Set to the current signature on
   // start() so the first poll cycle does not spuriously fire on the file's
   // pre-existing state. Comparing the full signature (size + nanosecond mtime +
@@ -40,6 +51,7 @@ public final class FSWatcher {
     coalesceInterval: TimeInterval = 0.25,
     pollInterval: TimeInterval = 1.0,
     enableFSEvents: Bool = true,
+    enableVnodeWatch: Bool = true,
     handler: @escaping ChangeHandler
   ) {
     self.walURL = walURL.standardizedFileURL
@@ -47,6 +59,7 @@ public final class FSWatcher {
     self.coalesceInterval = coalesceInterval
     self.pollInterval = pollInterval
     self.enableFSEvents = enableFSEvents
+    self.enableVnodeWatch = enableVnodeWatch
     self.handler = handler
     self.queue = DispatchQueue(label: "com.imu.watcher.fsevents")
   }
@@ -57,7 +70,7 @@ public final class FSWatcher {
 
   public func start() throws {
     try queue.sync {
-      guard stream == nil, pollTimer == nil else {
+      guard stream == nil, pollTimer == nil, vnodeSource == nil else {
         return
       }
 
@@ -104,6 +117,7 @@ public final class FSWatcher {
       }
 
       lastReportedSignature = WALChangeSignature.read(at: walURL)
+      armVnodeWatchIfNeeded()
 
       if pollInterval > 0 {
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -128,6 +142,8 @@ public final class FSWatcher {
 
       pollTimer?.cancel()
       pollTimer = nil
+
+      disarmVnodeWatch()
 
       if let activeStream = stream {
         FSEventStreamStop(activeStream)
@@ -169,7 +185,75 @@ public final class FSWatcher {
       return
     }
 
+    // A create/rename event on the WAL path is the earliest chance to re-arm
+    // the vnode watch on a replaced file.
+    armVnodeWatchIfNeeded()
     scheduleCoalescedCallback()
+  }
+
+  /// Whether the vnode watch currently holds an fd, and on which inode.
+  /// Internal for tests.
+  var armedVnodeInode: UInt64? {
+    queue.sync { vnodeSource == nil ? nil : vnodeInode }
+  }
+
+  /// Opens the vnode watch on the WAL, or re-opens it when the file at the
+  /// path is no longer the one the fd points at (deleted, renamed over,
+  /// recreated). Called on `queue` from start(), every poll tick and FSEvents
+  /// WAL events. A missing WAL just leaves the watch disarmed until a later
+  /// call finds it; the poll keeps covering that gap.
+  private func armVnodeWatchIfNeeded() {
+    guard enableVnodeWatch else {
+      return
+    }
+    let inode = WALChangeSignature.read(at: walURL).inode
+    if vnodeSource != nil, inode == vnodeInode {
+      return
+    }
+    disarmVnodeWatch()
+    guard inode != 0 else {
+      return
+    }
+
+    let fd = open(walURL.path, O_EVTONLY)
+    guard fd >= 0 else {
+      return
+    }
+    var info = stat()
+    guard fstat(fd, &info) == 0 else {
+      close(fd)
+      return
+    }
+
+    let source = DispatchSource.makeFileSystemObjectSource(
+      fileDescriptor: fd,
+      eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke],
+      queue: queue
+    )
+    source.setEventHandler { [weak self, weak source] in
+      guard let self, let source else {
+        return
+      }
+      let events = source.data
+      if !events.isDisjoint(with: [.delete, .rename, .revoke]) {
+        // The fd now points at a file that is gone from the path; re-arm on
+        // whatever is there now (or leave it to the next poll tick).
+        armVnodeWatchIfNeeded()
+      }
+      scheduleCoalescedCallback()
+    }
+    source.setCancelHandler {
+      close(fd)
+    }
+    vnodeSource = source
+    vnodeInode = UInt64(info.st_ino)
+    source.resume()
+  }
+
+  private func disarmVnodeWatch() {
+    vnodeSource?.cancel()
+    vnodeSource = nil
+    vnodeInode = 0
   }
 
   /// Called by the polling timer on `queue`. Detects WAL changes that FSEvents
@@ -177,7 +261,9 @@ public final class FSWatcher {
   /// TCC-protected directories like `~/Library/Messages`, issue #59). Compares
   /// the full change signature — not just size — so a same-size in-place frame
   /// overwrite in SQLite's post-checkpoint steady state is still caught (#111).
+  /// Also re-arms the vnode watch if the WAL was replaced or appeared late.
   private func pollWAL() {
+    armVnodeWatchIfNeeded()
     let currentSignature = WALChangeSignature.read(at: walURL)
     guard currentSignature != lastReportedSignature else {
       return
