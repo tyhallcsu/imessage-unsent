@@ -4,8 +4,8 @@ Crash-safe state-of-record. If a session died mid-flight, start here, then **re-
 everything** — this file is a lead, not a fact.
 
 - **Last updated:** 2026-12-28
-- **Verified position:** `main` @ `f42d257` (tag `v0.6.5`), v0.6.5 installed
-- **Status:** v0.6.5 released and installed; next: flaky BoundedProcessRunner timeout test (worker imu-bprflake)
+- **Verified position:** `main` @ `38a8941` (latest tag `v0.6.5`, installed)
+- **Status:** v0.6.5 released and installed; #236 (timeout fix) merged after it, unreleased
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
@@ -13,7 +13,7 @@ everything** — this file is a lead, not a fact.
 
 - **#234 (`f42d257`):** `Version.swift` → 0.6.5. Tag `v0.6.5` pushed; Release workflow green; published 00:31Z (2026-12-29) as Latest with 6 assets. Still ad-hoc signed (no Apple signing secrets).
 - **Installed here:** `make daemon-install` from the `v0.6.5` tag; menu-bar app replaced with the release zip (sha256 OK, 0.6.5). The previous app (`0.6.4-main.137fd79`, built by another session) was moved to the session scratchpad, not deleted. User re-toggled Full Disk Access; daemon restarted 00:45:01Z, `version=0.6.5`, 0 permission errors since. `make doctor`: all PASS except `disk.free` (10.8 GB, under 15 GB).
-- **Known flake:** `BoundedProcessRunnerTests.testHangingChildTimesOutIsKilledAndRunnerStaysUsable` (and once `ArchivePipelineTests.testArchivePipelineTimesOutHungRecoveryAndReportsScriptError`) fails about 3 runs in 5 at host load 300–500: the hung script's `done` marker appears after 3–5 s, so the child outlives the kill. Unrelated to the version bump (identical code on main). Worker imu-bprflake is finding the root cause.
+- **Known flake:** `BoundedProcessRunnerTests.testHangingChildTimesOutIsKilledAndRunnerStaysUsable` (and once `ArchivePipelineTests.testArchivePipelineTimesOutHungRecoveryAndReportsScriptError`) fails about 3 runs in 5 at host load 300–500: the hung script's `done` marker appears after 3–5 s, so the child outlives the kill. Unrelated to the version bump (identical code on main). **Fixed by #236 (`38a8941`):** `Process.terminate()` signalled the whole process group, so `sleep` could die first and bash ran its next line; the runner now SIGTERMs the script pid, then SIGKILLs the group after the grace period (also kills grandchildren that ignore SIGTERM). 20/20 on both tests. Unreleased; ships in the next release.
 
 ## Status 2026-12-28 — audit fixes, re-run recovery, deterministic fixtures
 
