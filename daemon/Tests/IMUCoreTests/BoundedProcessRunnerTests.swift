@@ -226,6 +226,41 @@ final class BoundedProcessRunnerTests: XCTestCase {
     }
   }
 
+  // MARK: - exit detection
+
+  /// Under heavy load in the full suite, `Process.waitUntilExit()` on a GCD
+  /// worker never returned for a child that had already been reaped
+  /// (`isRunning == false`), so a stub running one `echo` was reported
+  /// `.timedOut` after the full 120 s recovery timeout (`script_error`). Model
+  /// that missed wake-up with a semaphore nobody signals: the wait must still
+  /// see the exit straight away instead of sitting out its timeout.
+  func testExitIsSeenEvenWhenTheWakeUpNeverArrives() throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try process.run()
+    let neverSignalled = DispatchSemaphore(value: 0)
+
+    let started = Date()
+    let exited = BoundedProcessRunner.waitForExit(process, signal: neverSignalled, timeout: 30)
+
+    XCTAssertTrue(exited)
+    XCTAssertLessThan(Date().timeIntervalSince(started), 10, "a reaped child must not cost the whole timeout")
+  }
+
+  func testWaitForExitStillTimesOutOnARunningChild() throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    process.arguments = ["30"]
+    try process.run()
+    defer {
+      process.terminate()
+      process.waitUntilExit()
+    }
+
+    XCTAssertFalse(BoundedProcessRunner.waitForExit(process, signal: DispatchSemaphore(value: 0), timeout: 0.3))
+    XCTAssertTrue(process.isRunning)
+  }
+
   // MARK: - launch failure
 
   func testLaunchFailureIsReported() {
