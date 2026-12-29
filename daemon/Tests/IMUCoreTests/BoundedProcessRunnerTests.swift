@@ -49,9 +49,9 @@ final class BoundedProcessRunnerTests: XCTestCase {
   func testHangingChildTimesOutIsKilledAndRunnerStaysUsable() throws {
     let markers = scratch.appendingPathComponent("markers", isDirectory: true)
     try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)
-    // Writes `started`, then blocks in `sleep` (a grandchild that keeps the
-    // stdout/stderr write ends open even after we kill bash), then would write
-    // `done` — which must never happen because we terminate it first.
+    // Writes `started`, then blocks in `sleep` (a grandchild holding the
+    // stdout/stderr write ends), then would write `done` — which must never
+    // happen because we terminate bash first, then kill the whole group.
     let hang = try makeScript(
       "hang.sh",
       """
@@ -79,8 +79,8 @@ final class BoundedProcessRunnerTests: XCTestCase {
       FileManager.default.fileExists(atPath: markers.appendingPathComponent("done").path),
       "child must be killed before it finishes sleeping"
     )
-    // Must return promptly even though the orphaned `sleep` still holds the pipe:
-    // timeout(3) + SIGTERM grace(0.5) + two bounded drains(0.5 each) + slack.
+    // Must return promptly: timeout(3) + SIGTERM grace(0.5) + reap(0.5) + two
+    // bounded drains(0.5 each) + slack.
     XCTAssertLessThan(elapsed, 8, "timeout path must not hang on a lingering grandchild")
 
     // The runner is stateless and must work again right after a timeout.
@@ -168,6 +168,64 @@ final class BoundedProcessRunnerTests: XCTestCase {
     XCTAssertLessThan(elapsed, 4, "must not block on the orphaned grandchild holding the pipe")
   }
 
+  // MARK: - timeout must take down the whole process group
+
+  func testTimeoutKillsGrandchildThatIgnoresSIGTERM() throws {
+    let markers = scratch.appendingPathComponent("markers", isDirectory: true)
+    try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)
+    // A grandchild that ignores SIGTERM (think a Python helper with its own
+    // handler) used to survive the timeout forever: SIGKILL only went to the
+    // script's pid. It must now die with the rest of the process group.
+    let script = try makeScript(
+      "stubborn.sh",
+      """
+      #!/usr/bin/env bash
+      ( trap '' TERM; exec sleep 30 ) &
+      echo $! > "$1/grandchild.pid"
+      wait
+      """
+    )
+    let runner = BoundedProcessRunner(timeout: 3, terminationGrace: 0.5, outputByteCap: 1024)
+
+    let result = runner.run(executableURL: script, arguments: [markers.path])
+
+    XCTAssertEqual(result.outcome, .timedOut)
+    let pidText = try String(contentsOf: markers.appendingPathComponent("grandchild.pid"), encoding: .utf8)
+    let grandchild = try XCTUnwrap(pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)))
+    defer { kill(grandchild, SIGKILL) } // exact pid; never leak a 30 s sleep on failure
+    XCTAssertTrue(
+      waitUntilGone(grandchild, within: 3),
+      "grandchild must be killed with the process group, not orphaned"
+    )
+  }
+
+  func testTimedOutScriptNeverRunsItsNextCommand() throws {
+    // `terminate()` signalled the whole process group, so SIGTERM hit `sleep`
+    // and bash together. When `sleep` died first, bash returned from wait4 and
+    // ran the next line (observed 9/20 at load ~300). Signalling the script
+    // first, then killing the group, means it can never get past the hung step.
+    let runner = BoundedProcessRunner(timeout: 0.4, terminationGrace: 0.5, outputByteCap: 1024)
+    for attempt in 1...8 {
+      let markers = scratch.appendingPathComponent("markers-\(attempt)", isDirectory: true)
+      try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)
+      let script = try makeScript(
+        "hang-\(attempt).sh",
+        """
+        #!/usr/bin/env bash
+        echo started > "$1/started"
+        sleep 10
+        echo done > "$1/done"
+        """
+      )
+      let result = runner.run(executableURL: script, arguments: [markers.path])
+      XCTAssertEqual(result.outcome, .timedOut, "attempt \(attempt)")
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: markers.appendingPathComponent("done").path),
+        "attempt \(attempt): script ran past the hung command after the timeout"
+      )
+    }
+  }
+
   // MARK: - launch failure
 
   func testLaunchFailureIsReported() {
@@ -187,5 +245,18 @@ final class BoundedProcessRunnerTests: XCTestCase {
     try body.write(to: url, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     return url
+  }
+
+  /// Polls until `pid` no longer exists (ESRCH). A zombie still answers
+  /// `kill(pid, 0)`, but an orphaned grandchild is reaped by launchd.
+  private func waitUntilGone(_ pid: pid_t, within seconds: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    repeat {
+      if kill(pid, 0) != 0, errno == ESRCH {
+        return true
+      }
+      usleep(50_000)
+    } while Date() < deadline
+    return false
   }
 }
