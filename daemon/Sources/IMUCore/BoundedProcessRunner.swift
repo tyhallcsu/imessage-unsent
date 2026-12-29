@@ -145,6 +145,15 @@ struct BoundedProcessRunner {
     let stdoutDrain = SubprocessOutputDrain(handle: stdoutPipe.fileHandleForReading, cap: outputByteCap)
     let stderrDrain = SubprocessOutputDrain(handle: stderrPipe.fileHandleForReading, cap: outputByteCap)
 
+    // Exit is observed through `terminationHandler`, never `waitUntilExit()`.
+    // `waitUntilExit()` on a GCD worker spins that thread's run loop, and under
+    // heavy load it was seen never to return although the child had been
+    // reaped (`isRunning == false`): a one-line `echo` then sat out the whole
+    // timeout and came back `.timedOut`. Set before `run()` so a child that
+    // exits at once can't be missed.
+    let exited = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in exited.signal() }
+
     do {
       try process.run()
     } catch {
@@ -164,12 +173,6 @@ struct BoundedProcessRunner {
     stdoutDrain.start()
     stderrDrain.start()
 
-    let exited = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .utility).async {
-      process.waitUntilExit()
-      exited.signal()
-    }
-
     // Foundation spawns the child as the leader of its own process group, so
     // the group is the child plus every descendant that didn't setsid/setpgid.
     // Captured now, while the pid is certainly ours.
@@ -177,14 +180,14 @@ struct BoundedProcessRunner {
     let group = Self.ownProcessGroup(of: pid)
 
     var timedOut = false
-    if exited.wait(timeout: .now() + timeout) == .timedOut {
+    if !Self.waitForExit(process, signal: exited, timeout: timeout) {
       timedOut = true
       // SIGTERM the script itself, not the group. `Process.terminate()`
       // signals the whole group, which races: when a foreground `sleep` dies
       // of it first, bash returns from wait4 and runs its next command instead
       // of dying. A pid-only SIGTERM reliably kills a default-disposition bash.
       kill(pid, SIGTERM)
-      let leaderExited = exited.wait(timeout: .now() + terminationGrace) == .success
+      let leaderExited = Self.waitForExit(process, signal: exited, timeout: terminationGrace)
       // Then SIGKILL the whole group, leader included if it trapped SIGTERM.
       // Without this, grandchildren (a hung `python3`, a `sleep`) outlive the
       // timeout as orphans — and one that ignores SIGTERM lives forever.
@@ -194,8 +197,8 @@ struct BoundedProcessRunner {
         kill(pid, SIGKILL)
       }
       // Bounded final reap: even a briefly-unkillable (D-state) child can't
-      // hang us — we return and the background waiter releases when it dies.
-      _ = exited.wait(timeout: .now() + terminationGrace)
+      // hang us — we return and Foundation reaps it when it dies.
+      _ = Self.waitForExit(process, signal: exited, timeout: terminationGrace)
     }
 
     let (outData, outTruncated) = stdoutDrain.collect(timeout: terminationGrace)
@@ -209,6 +212,21 @@ struct BoundedProcessRunner {
       stdoutTruncated: outTruncated,
       stderrTruncated: errTruncated
     )
+  }
+
+  /// Waits up to `timeout` for the child to be reaped; true if it was.
+  ///
+  /// `terminationHandler` wakes us at once. Polling `isRunning` is a backstop:
+  /// if Foundation ever reaps the child without the callback reaching us, we
+  /// lose one 50 ms slice instead of the whole timeout.
+  static func waitForExit(_ process: Process, signal: DispatchSemaphore, timeout: TimeInterval) -> Bool {
+    let deadline = DispatchTime.now() + timeout
+    while process.isRunning {
+      let now = DispatchTime.now()
+      if now >= deadline { return false }
+      if signal.wait(timeout: min(deadline, now + 0.05)) == .success { return true }
+    }
+    return true
   }
 
   /// The child's process group, only if the child leads a group of its own.
