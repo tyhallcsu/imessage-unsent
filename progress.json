@@ -214,8 +214,9 @@
     { "id": 68, "task": "Fix flaky BoundedProcessRunner timeout test (child outlives kill under load)", "status": "done", "evidence": "#236 merged 38a8941: SIGTERM the script pid, then SIGKILL the process group; 9/20 -> 20/20 and 11/20 -> 20/20; shipped in v0.6.6" },
     { "id": 69, "task": "Fix missed child exit in BoundedProcessRunner (waitUntilExit hang under load)", "status": "done", "evidence": "#239 merged 5511e80: terminationHandler + 50 ms isRunning poll; 5 full runs 296/0" },
     { "id": 70, "task": "Cut and install v0.6.6", "status": "done", "evidence": "#238 7da90df; tag v0.6.6 published 2026-12-29 07:18Z, 6 assets; installed; FDA granted 08:16Z, 0 errors, Doctor clean" },
-    { "id": 71, "task": "Close D-12 pid-reuse race in BoundedProcessRunner", "status": "done", "evidence": "#242 merged df129b4: proc_pidinfo start-time check before kill/killpg; 5 tests; unreleased" },
-    { "id": 72, "task": "Make watcher-to-detector latency test reliable (roadmap 65)", "status": "done", "evidence": "#243 merged bd05b2a: in-process insert, median of 5, 500 ms kept; unreleased" },
-    { "id": 73, "task": "Measure whether real detection is FSEvents- or poll-driven (Messages holds chat.db-wal open)", "status": "todo", "evidence": "lead from #243 measurements; not proven on real Messages" }
+    { "id": 71, "task": "Close D-12 pid-reuse race in BoundedProcessRunner", "status": "done", "evidence": "#242 merged df129b4: proc_pidinfo start-time check before kill/killpg; 5 tests; shipped in v0.6.7" },
+    { "id": 72, "task": "Make watcher-to-detector latency test reliable (roadmap 65)", "status": "done", "evidence": "#243 merged bd05b2a: in-process insert, median of 5, 500 ms kept; shipped in v0.6.7" },
+    { "id": 73, "task": "Measure whether real detection is FSEvents- or poll-driven (Messages holds chat.db-wal open)", "status": "todo", "evidence": "lead from #243 measurements; not proven on real Messages" },
+    { "id": 74, "task": "Cut and install v0.6.7", "status": "done", "evidence": "#245 6447443; tag v0.6.7 published 2026-12-29 09:29Z, 6 assets; installed; FDA granted 09:56Z, 0 errors, Doctor clean" }
   ]
 }
