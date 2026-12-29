@@ -47,6 +47,17 @@ The watcher daemon serves a Unix-domain socket at `~/Library/Application Support
 - The `recent` response carries the **recovered plaintext** of unsent messages — the same data already on disk under `~/Library/Application Support/imessage-unsent/archives/<dir>/recovery.json`. Any process running as your user could read that archive directly; the socket does not widen the blast radius. If you do not want plaintext available to other processes running as your user, do not run the daemon.
 - No authentication token is required. Same-user trust on the local machine is the only boundary. If we ever cross user boundaries (e.g., a system-wide LaunchDaemon) this needs to change.
 
+## Update check (menu-bar app)
+
+The menu-bar app makes exactly one kind of outbound request on its own: a check for a newer release. The daemon makes none. Code: [`gui/Sources/IMUMenuBarCore/Services/UpdateChecker.swift`](gui/Sources/IMUMenuBarCore/Services/UpdateChecker.swift).
+
+- **To whom**: `GET https://api.github.com/repos/tyhallcsu/imessage-unsent/releases/latest` (GitHub's public REST API, unauthenticated).
+- **What is sent**: the headers `Accept: application/vnd.github+json` and `User-Agent: iMessage-Unsent/<app version>`. No body, no query string, no cookies (ephemeral `URLSession`, cookie storage and cache disabled), no token, no install ID, no telemetry. macOS's networking stack may add standard transport headers such as `Accept-Language` and `Accept-Encoding`. GitHub sees your IP address, as with any HTTPS request.
+- **What is read back**: only `tag_name` and `html_url`. Drafts and prereleases are ignored, and `html_url` must be an `https://github.com/` link.
+- **When**: at launch and then at most once per 24 hours (the last check time and result live in the app's `UserDefaults`). Rate-limit (HTTP 403/429) and offline failures are recorded silently and never alert. App Doctor's `app.latest` row reads that cache and only makes a short (5 s) request when nothing is cached and automatic checks are on.
+- **What it does with the answer**: shows "Update available: vX.Y.Z" in the menu, which opens the release page in your browser. Nothing is downloaded or installed.
+- **How to disable**: Settings → Updates → turn off **Check for updates automatically** (or `defaults write com.imessage-unsent.app updateCheck.automatic -bool false`). With it off, the app makes no request unless you choose **Check for Updates…**.
+
 ## Webhook delivery security
 
 When `[notifications].webhook` and `[notifications].webhook_signing_secret` are both set in `~/.config/imessage-unsent/config.toml`, each successful recovery causes the daemon to POST a JSON body to the configured URL. The implementation lives in [`daemon/Sources/IMUCore/RecoveryNotifier.swift`](daemon/Sources/IMUCore/RecoveryNotifier.swift) (`WebhookDelivery`).

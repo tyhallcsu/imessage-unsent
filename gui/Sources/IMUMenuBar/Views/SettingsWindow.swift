@@ -8,7 +8,9 @@ struct SettingsWindow: View {
   @ObservedObject var settingsModel: SettingsModel
   @ObservedObject var permissionModel: NotificationPermissionModel
   @ObservedObject var restartModel: DaemonRestartModel
+  @ObservedObject var updateModel: UpdateCheckModel
   @StateObject private var contactsModel = ContactsPermissionModel()
+  @State private var updateCheckMessage: String?
 
   var body: some View {
     Form {
@@ -16,6 +18,7 @@ struct SettingsWindow: View {
       notificationsSection
       contactsSection
       storageSection
+      updatesSection
       diagnosticsSection
       footerSection
     }
@@ -330,6 +333,33 @@ struct SettingsWindow: View {
         }
       }
       .help("Older archives beyond this count are pruned automatically by the daemon.")
+    }
+  }
+
+  private var updatesSection: some View {
+    Section("Updates") {
+      Toggle("Check for updates automatically", isOn: Binding(
+        get: { updateModel.automaticEnabled },
+        set: { updateModel.automaticEnabled = $0 }
+      ))
+      .help("At most once a day, asks GitHub for the latest release. Sends only the app version as the User-Agent. Applies immediately; no Save needed.")
+      if let update = updateModel.availableUpdate {
+        Button("Update available: \(update.displayVersion) — open release page") {
+          NSWorkspace.shared.open(update.htmlURL)
+        }
+      }
+      Button(updateModel.isChecking ? "Checking…" : "Check for Updates Now") {
+        Task { @MainActor in
+          let result = await updateModel.checkNow()
+          updateCheckMessage = result.message
+        }
+      }
+      .disabled(updateModel.isChecking)
+      if let updateCheckMessage {
+        Text(updateCheckMessage)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
     }
   }
 

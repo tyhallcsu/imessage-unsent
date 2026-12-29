@@ -11,7 +11,7 @@ struct IMUMenuBarApp: App {
 
   var body: some Scene {
     MenuBarExtra {
-      MenuBarContentView(model: appDelegate.model)
+      MenuBarContentView(model: appDelegate.model, updates: appDelegate.updateModel)
         .onAppear {
           // Re-entry guard only. Bootstrap happens in
           // applicationDidFinishLaunching — with .menu style this content is
@@ -37,13 +37,14 @@ struct IMUMenuBarApp: App {
         model: appDelegate.model,
         settingsModel: appDelegate.settingsModel,
         permissionModel: appDelegate.permissionModel,
-        restartModel: appDelegate.restartModel
+        restartModel: appDelegate.restartModel,
+        updateModel: appDelegate.updateModel
       )
     }
     .handlesExternalEvents(matching: ["settings"])
 
     Window("imessage-unsent Doctor", id: "doctor") {
-      DoctorWindow()
+      DoctorWindow(updateChecker: IMUAppDelegate.updateChecker)
     }
     .handlesExternalEvents(matching: ["doctor"])
 
@@ -95,7 +96,17 @@ final class IMUAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
     )
   )
 
+  /// One checker for the menu, Settings and App Doctor, so they share the
+  /// UserDefaults cache and the 24 h throttle.
+  static let updateChecker: UpdateChecker = {
+    let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
+    return UpdateChecker(fetcher: GitHubReleaseFetcher(appVersion: version), appVersion: version)
+  }()
+
+  let updateModel = UpdateCheckModel(checker: IMUAppDelegate.updateChecker)
+
   private var recoveryWatcher: RecoveryWatcher?
+  private var updateTimer: Timer?
   private var didBootstrap = false
   private var cancellables: Set<AnyCancellable> = []
 
@@ -136,6 +147,16 @@ final class IMUAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
     )
     watcher.start()
     recoveryWatcher = watcher
+    startUpdateChecks()
+  }
+
+  /// Checks at launch, then re-asks hourly; `checkIfDue` only touches the
+  /// network when automatic checks are on and 24 h have passed.
+  private func startUpdateChecks() {
+    Task { await updateModel.checkIfDue() }
+    updateTimer = Timer.scheduledTimer(withTimeInterval: 60 * 60, repeats: true) { [weak self] _ in
+      Task { @MainActor in await self?.updateModel.checkIfDue() }
+    }
   }
 
   nonisolated func application(_ application: NSApplication, open urls: [URL]) {

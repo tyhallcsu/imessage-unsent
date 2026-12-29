@@ -522,6 +522,7 @@ The menu-bar icon flips from `xmark.octagon` (Daemon Down) to `checkmark.circle`
 
 - **"Open History"** → window listing recovered messages, "Open archive" reveals the archive folder in Finder.
 - **"Open Settings"** → daemon status, version, uptime, recovery count, last error, data dir.
+- **"Check for Updates…"** → asks GitHub for the latest release and reports "You're up to date" or "Update available: vX.Y.Z" (opens the release page; nothing is downloaded or installed). The app also checks at launch, at most once a day; turn that off in Settings → Updates. This is the app's only network request; see [SECURITY.md](SECURITY.md#update-check-menu-bar-app) for exactly what is sent.
 - Native macOS notifications are posted by the **menu bar app** (not the daemon — a non-bundled CLI cannot use `UNUserNotificationCenter`). Enable them via Settings → Notifications → "Enable notifications".
 
 Where things live after `make daemon-install`:

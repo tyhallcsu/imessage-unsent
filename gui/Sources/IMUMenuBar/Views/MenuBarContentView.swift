@@ -4,6 +4,7 @@ import IMUMenuBarCore
 
 struct MenuBarContentView: View {
   @ObservedObject var model: MenuBarModel
+  @ObservedObject var updates: UpdateCheckModel
   // Direct scene routing: the imu:// URL round-trip goes through Launch
   // Services, which is a silent no-op in unbundled dev builds and can route
   // to the WRONG copy when two installs share the bundle id. The URL scheme
@@ -28,6 +29,15 @@ struct MenuBarContentView: View {
           openWindow(id: "settings")
         } label: {
           Label("Full Disk Access needed — recovery is paused", systemImage: "lock.trianglebadge.exclamationmark")
+        }
+      }
+
+      // Opening the release page is the only action: no download, no install.
+      if let update = updates.availableUpdate {
+        Button {
+          NSWorkspace.shared.open(update.htmlURL)
+        } label: {
+          Label("Update available: \(update.displayVersion)", systemImage: "arrow.down.circle")
         }
       }
 
@@ -73,6 +83,12 @@ struct MenuBarContentView: View {
 
       Divider()
 
+      Button("Check for Updates…") {
+        Task { @MainActor in
+          presentUpdateResult(await updates.checkNow())
+        }
+      }
+      .disabled(updates.isChecking)
       Button("About iMessage Unsent…") {
         openWindow(id: "about")
       }
@@ -80,6 +96,23 @@ struct MenuBarContentView: View {
         NSApp.terminate(nil)
       }
       .keyboardShortcut("q", modifiers: .command)
+    }
+  }
+
+  private func presentUpdateResult(_ result: ManualCheckResult) {
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = result.message
+    if let release = result.release {
+      alert.informativeText = "Open the release page to download it. Nothing is installed automatically."
+      alert.addButton(withTitle: "Open Release Page")
+      alert.addButton(withTitle: "Later")
+      if alert.runModal() == .alertFirstButtonReturn {
+        NSWorkspace.shared.open(release.htmlURL)
+      }
+    } else {
+      alert.addButton(withTitle: "OK")
+      alert.runModal()
     }
   }
 

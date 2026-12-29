@@ -336,6 +336,8 @@ public final class DefaultHealthChecker: HealthChecking {
   private let daemonVersionProbe: DaemonVersionProbing
   private let expectedDaemonVersion: String?
   private let thresholds: StorageThresholds
+  private let latestRelease: LatestReleaseProviding
+  private let appVersion: String
 
   public init(
     paths: HealthCheckPaths = .defaults(),
@@ -348,7 +350,9 @@ public final class DefaultHealthChecker: HealthChecking {
     storage: StorageProbing = DefaultStorageProbe(),
     daemonVersionProbe: DaemonVersionProbing = DefaultDaemonVersionProbe(),
     expectedDaemonVersion: String? = DefaultHealthChecker.bundledDaemonVersion(),
-    thresholds: StorageThresholds = .defaults
+    thresholds: StorageThresholds = .defaults,
+    latestRelease: LatestReleaseProviding = NoLatestReleaseProvider(),
+    appVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
   ) {
     self.paths = paths
     self.daemon = daemon
@@ -361,6 +365,8 @@ public final class DefaultHealthChecker: HealthChecking {
     self.daemonVersionProbe = daemonVersionProbe
     self.expectedDaemonVersion = expectedDaemonVersion
     self.thresholds = thresholds
+    self.latestRelease = latestRelease
+    self.appVersion = appVersion
   }
 
   /// The daemon version this app build expects. Release builds stamp the
@@ -401,6 +407,12 @@ public final class DefaultHealthChecker: HealthChecking {
     let resolved = paths.overriding(dataDir: parsedConfig?.dataDir)
     let notifStatus = await notifications.authorizationStatus()
     let launchctlResult = launchctl.print(serviceTarget: launchctlServiceTarget)
+    // One `--version` probe per run, shared by daemon.version and app.latest.
+    let binaryUsable = files.exists(resolved.daemonBinary) && files.isExecutable(resolved.daemonBinary)
+    let daemonProbe: DaemonVersionProbeResult? = (binaryUsable && expectedDaemonVersion != nil)
+      ? daemonVersionProbe.installedVersion(binary: resolved.daemonBinary)
+      : nil
+    let release = await latestRelease.latestRelease()
 
     var checks: [HealthCheck] = []
     checks.append(checkDaemonBinary(paths: resolved))
@@ -409,7 +421,8 @@ public final class DefaultHealthChecker: HealthChecking {
     checks.append(checkRecoveryScripts(paths: resolved))
     checks.append(checkDaemonRunning(paths: resolved, pong: pong))
     checks.append(checkDaemonStatus(status: status, pong: pong))
-    checks.append(checkDaemonVersion(paths: resolved))
+    checks.append(checkDaemonVersion(paths: resolved, probe: daemonProbe))
+    checks.append(checkLatestRelease(snapshot: release, daemonProbe: daemonProbe))
     checks.append(checkFullDiskAccess(paths: resolved))
     checks.append(checkDaemonFullDiskAccess(status: status, pong: pong, paths: resolved))
     checks.append(checkDataDir(paths: resolved))
@@ -850,11 +863,12 @@ public final class DefaultHealthChecker: HealthChecking {
     )
   }
 
-  private func checkDaemonVersion(paths: HealthCheckPaths) -> HealthCheck {
+  private func checkDaemonVersion(paths: HealthCheckPaths, probe: DaemonVersionProbeResult?) -> HealthCheck {
     let id = "daemon.version"
-    let title = "Daemon up to date"
+    let title = "Daemon matches app"
     let order = 6
     let remediation = "Run `make daemon-install`, then re-grant Full Disk Access to `imu-watcher` (System Settings → Privacy & Security → Full Disk Access: toggle it off and back on)."
+    let appRemediation = "Install the app from the latest release, then quit and reopen it."
     let binary = paths.daemonBinary
     guard files.exists(binary), files.isExecutable(binary) else {
       return HealthCheck(
@@ -863,14 +877,14 @@ public final class DefaultHealthChecker: HealthChecking {
         detail: "See `daemon.binary` for remediation."
       )
     }
-    guard let expected = expectedDaemonVersion else {
+    guard let expected = expectedDaemonVersion, let probe else {
       return HealthCheck(
         id: id, category: .daemon, order: order, severity: .info, title: title,
         summary: "Skipped — this app build carries no version stamp (dev build)",
         detail: "Release builds compare the installed daemon against the app's version."
       )
     }
-    switch daemonVersionProbe.installedVersion(binary: binary) {
+    switch probe {
     case .predatesVersionFlag:
       return HealthCheck(
         id: id, category: .daemon, order: order, severity: .warn, title: title,
@@ -886,21 +900,113 @@ public final class DefaultHealthChecker: HealthChecking {
         remediation: remediation
       )
     case let .version(installed):
-      if DaemonVersion.isOlder(installed, than: expected) == true {
+      switch DaemonVersion.compare(installed, expected) {
+      case .orderedAscending?:
         return HealthCheck(
           id: id, category: .daemon, order: order, severity: .warn, title: title,
-          summary: "Installed daemon v\(installed) is older than v\(expected)",
+          summary: "Installed daemon v\(installed) is older than the app (v\(expected))",
           detail: "Binary: \(binary.path)",
           remediation: remediation
         )
+      case .orderedDescending?:
+        return HealthCheck(
+          id: id, category: .daemon, order: order, severity: .warn, title: title,
+          summary: "This app (v\(expected)) is older than the installed daemon v\(installed)",
+          detail: "Binary: \(binary.path). The daemon was updated but the menu-bar app was not.",
+          remediation: appRemediation,
+          remediationURL: GitHubReleaseFetcher.releasesPageURL
+        )
+      case .orderedSame?, nil:
+        return HealthCheck(
+          id: id, category: .daemon, order: order, severity: .pass, title: title,
+          summary: "Installed daemon v\(installed) (app expects v\(expected))",
+          detail: "Binary: \(binary.path)"
+        )
       }
-      return HealthCheck(
-        id: id, category: .daemon, order: order, severity: .pass, title: title,
-        summary: "Installed daemon v\(installed) (app expects v\(expected))",
-        detail: "Binary: \(binary.path)"
-      )
     }
   }
+
+  /// `app.latest`: compares the app and daemon to the cached latest GitHub
+  /// release. Never blocks on the network beyond the provider's own short
+  /// timeout, and never fails — an unknown release is INFO.
+  private func checkLatestRelease(
+    snapshot: LatestReleaseSnapshot,
+    daemonProbe: DaemonVersionProbeResult?
+  ) -> HealthCheck {
+    let id = "app.latest"
+    let title = "Latest release"
+    let order = 7
+    let release: ReleaseInfo
+    let checkedAt: Date
+    switch snapshot {
+    case let .known(info, at):
+      release = info
+      checkedAt = at
+    case .neverChecked:
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .info, title: title,
+        summary: "Not checked yet",
+        detail: "Use Check for Updates… in the menu bar to compare against the latest GitHub release."
+      )
+    case .disabled:
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .info, title: title,
+        summary: "Skipped — automatic update checks are off",
+        detail: "Turn on Settings → Updates → Check for updates automatically, or use Check for Updates… in the menu bar."
+      )
+    case let .unavailable(reason):
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .info, title: title,
+        summary: "Could not check for the latest release",
+        detail: "\(reason). This is not an error; the check will retry later."
+      )
+    }
+
+    let latest = release.tagName
+    let daemonInstalled: String? = {
+      if case let .version(installed)? = daemonProbe { return installed }
+      return nil
+    }()
+    var behind: [String] = []
+    if DaemonVersion.compare(appVersion, latest) == .orderedAscending {
+      behind.append("app v\(appVersion.trimmingPrefixV())")
+    }
+    if let daemonInstalled, DaemonVersion.compare(daemonInstalled, latest) == .orderedAscending {
+      behind.append("daemon v\(daemonInstalled.trimmingPrefixV())")
+    } else if case .predatesVersionFlag? = daemonProbe {
+      behind.append("daemon (predates `--version`)")
+    }
+    let checkedLine = "Checked \(Self.isoFormatter.string(from: checkedAt)). Release page: \(release.htmlURL.absoluteString)"
+
+    if !behind.isEmpty {
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .warn, title: title,
+        summary: "\(release.displayVersion) is available",
+        detail: "Behind the latest release: \(behind.joined(separator: ", ")).\n\(checkedLine)",
+        remediation: "Open the \(release.displayVersion) release page to download it.",
+        remediationURL: release.htmlURL
+      )
+    }
+    if DaemonVersion.parse(appVersion) == nil {
+      return HealthCheck(
+        id: id, category: .daemon, order: order, severity: .info, title: title,
+        summary: "Latest release is \(release.displayVersion) (this is a \(appVersion) build)",
+        detail: checkedLine
+      )
+    }
+    let daemonPart = daemonInstalled.map { " and daemon v\($0.trimmingPrefixV())" } ?? ""
+    return HealthCheck(
+      id: id, category: .daemon, order: order, severity: .pass, title: title,
+      summary: "App v\(appVersion.trimmingPrefixV())\(daemonPart) at the latest release (\(release.displayVersion))",
+      detail: checkedLine
+    )
+  }
+
+  private static let isoFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter
+  }()
 
   private func checkArchiveStorage(paths: HealthCheckPaths) -> HealthCheck {
     let id = "archives.size"

@@ -101,28 +101,32 @@ if [[ -z "$expected_version" && -r "$VERSION_SWIFT" ]]; then
 fi
 version_fix="Run 'make daemon-install', then re-grant Full Disk Access to imu-watcher (System Settings → Privacy & Security → Full Disk Access: toggle it off and back on)."
 if [[ ! -x "$DAEMON_BINARY" ]]; then
-  emit INFO daemon.version "Daemon up to date" \
+  emit INFO daemon.version "Daemon matches app" \
     "Skipped — daemon binary not installed or not executable"
 elif ! is_version "$expected_version"; then
-  emit INFO daemon.version "Daemon up to date" \
+  emit INFO daemon.version "Daemon matches app" \
     "Skipped — expected version unknown (run from a repo checkout)"
 elif ! LC_ALL=C grep -aqF "$STRICT_ARGV_MARKER" "$DAEMON_BINARY"; then
-  emit WARN daemon.version "Daemon up to date" \
+  emit WARN daemon.version "Daemon matches app" \
     "Installed daemon is older than v$expected_version (predates --version; not executed)" \
     "$version_fix"
 else
   # perl's alarm survives exec, so a hung binary is killed after 3 s.
   installed_version="$(perl -e 'alarm 3; exec @ARGV' "$DAEMON_BINARY" --version 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
   if ! is_version "$installed_version"; then
-    emit WARN daemon.version "Daemon up to date" \
+    emit WARN daemon.version "Daemon matches app" \
       "Could not read the installed daemon version (imu-watcher --version failed)" \
       "$version_fix"
   elif version_older "$installed_version" "$expected_version"; then
-    emit WARN daemon.version "Daemon up to date" \
+    emit WARN daemon.version "Daemon matches app" \
       "Installed daemon v$installed_version is older than v$expected_version" \
       "$version_fix"
+  elif version_older "$expected_version" "$installed_version"; then
+    emit WARN daemon.version "Daemon matches app" \
+      "Installed daemon v$installed_version is newer than v$expected_version (this checkout / app)" \
+      "Install the app from the latest release (https://github.com/tyhallcsu/imessage-unsent/releases/latest), or update this checkout with 'git pull'."
   else
-    emit PASS daemon.version "Daemon up to date" \
+    emit PASS daemon.version "Daemon matches app" \
       "Installed daemon v$installed_version (expected v$expected_version)"
   fi
 fi
