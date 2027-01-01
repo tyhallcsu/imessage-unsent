@@ -342,7 +342,7 @@ struct SettingsWindow: View {
         get: { updateModel.automaticEnabled },
         set: { updateModel.automaticEnabled = $0 }
       ))
-      .help("At most once a day, asks GitHub for the latest release. Sends only the app version as the User-Agent. Applies immediately; no Save needed.")
+      .help("At most once a day (hourly retries after a failed check), asks GitHub for the latest release. Sends only the app version as the User-Agent. Applies immediately; no Save needed.")
       if let update = updateModel.availableUpdate {
         Button("Update available: \(update.displayVersion) — open release page") {
           NSWorkspace.shared.open(update.htmlURL)
@@ -351,7 +351,7 @@ struct SettingsWindow: View {
       Button(updateModel.isChecking ? "Checking…" : "Check for Updates Now") {
         Task { @MainActor in
           let result = await updateModel.checkNow()
-          updateCheckMessage = result.message
+          updateCheckMessage = [result.message, result.hint].compactMap { $0 }.joined(separator: "\n")
         }
       }
       .disabled(updateModel.isChecking)

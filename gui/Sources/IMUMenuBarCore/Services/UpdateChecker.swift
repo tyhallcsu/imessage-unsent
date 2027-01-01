@@ -24,10 +24,13 @@ public enum ReleaseFetchResult: Equatable, Sendable {
   case release(ReleaseInfo)
   /// No usable release: 404, or the "latest" entry is a draft/prerelease.
   case noRelease
-  /// HTTP 403/429 — GitHub's unauthenticated rate limit.
-  case rateLimited
+  /// HTTP 403/429 — GitHub's unauthenticated rate limit. `retryAt` comes
+  /// from `Retry-After` or `X-RateLimit-Reset` when GitHub sent one.
+  case rateLimited(retryAt: Date? = nil)
   /// Offline, timed out, unexpected status, or an unparseable body.
-  case failed(String)
+  /// `reason` is the error text only; `connection` is true for
+  /// connection-level `URLError`s (see `isConnectionLevel`).
+  case failed(String, connection: Bool = false)
 }
 
 // MARK: - HTTP transport
@@ -83,10 +86,16 @@ public struct GitHubReleaseFetcher: ReleaseFetching {
 
   private let transport: HTTPTransport
   private let appVersion: String
+  private let now: @Sendable () -> Date
 
-  public init(transport: HTTPTransport = URLSessionTransport(), appVersion: String) {
+  public init(
+    transport: HTTPTransport = URLSessionTransport(),
+    appVersion: String,
+    now: @escaping @Sendable () -> Date = { Date() }
+  ) {
     self.transport = transport
     self.appVersion = appVersion
+    self.now = now
   }
 
   public func makeRequest(timeout: TimeInterval) -> URLRequest {
@@ -108,18 +117,45 @@ public struct GitHubReleaseFetcher: ReleaseFetching {
     do {
       (data, response) = try await transport.send(makeRequest(timeout: timeout))
     } catch {
-      return .failed(error.localizedDescription)
+      return .failed(error.localizedDescription, connection: Self.isConnectionLevel(error))
     }
     switch response.statusCode {
     case 200:
       return Self.parse(data)
     case 403, 429:
-      return .rateLimited
+      return .rateLimited(retryAt: Self.rateLimitRetryDate(response, now: now()))
     case 404:
       return .noRelease
     default:
       return .failed("HTTP \(response.statusCode)")
     }
+  }
+
+  /// URLError codes that mean the request never reached GitHub: offline,
+  /// DNS, refused/dropped connections, TLS setup, timeouts. A local
+  /// firewall blocking the app typically surfaces as one of these.
+  static let connectionLevelCodes: Set<URLError.Code> = [
+    .cannotConnectToHost, .notConnectedToInternet, .networkConnectionLost, .timedOut,
+    .secureConnectionFailed, .cannotFindHost, .dnsLookupFailed
+  ]
+
+  public static func isConnectionLevel(_ error: Error) -> Bool {
+    guard let urlError = error as? URLError else { return false }
+    return connectionLevelCodes.contains(urlError.code)
+  }
+
+  /// When GitHub says a rate-limited client may retry: `Retry-After`
+  /// (seconds) first, else `X-RateLimit-Reset` (epoch seconds), else nil.
+  public static func rateLimitRetryDate(_ response: HTTPURLResponse, now: Date) -> Date? {
+    if let raw = response.value(forHTTPHeaderField: "Retry-After"),
+       let seconds = TimeInterval(raw.trimmingCharacters(in: .whitespaces)), seconds >= 0 {
+      return now.addingTimeInterval(seconds)
+    }
+    if let raw = response.value(forHTTPHeaderField: "X-RateLimit-Reset"),
+       let epoch = TimeInterval(raw.trimmingCharacters(in: .whitespaces)), epoch > 0 {
+      return Date(timeIntervalSince1970: epoch)
+    }
+    return nil
   }
 
   private struct Payload: Decodable {
@@ -185,7 +221,8 @@ public enum UpdateStatus: Equatable, Sendable {
 // MARK: - Persistence
 
 /// The last check, persisted in UserDefaults. `release` survives failed
-/// checks so a later offline launch still shows a known update.
+/// checks so a later offline launch still shows a known update. Fields
+/// added after the first release are optional so older records decode.
 public struct UpdateCheckRecord: Codable, Equatable, Sendable {
   public enum Outcome: String, Codable, Sendable {
     case ok
@@ -198,12 +235,47 @@ public struct UpdateCheckRecord: Codable, Equatable, Sendable {
   public var outcome: Outcome
   public var release: ReleaseInfo?
   public var releaseCheckedAt: Date?
+  /// Error text of the last `.failed` check (e.g. "HTTP 502" or the
+  /// URLError description). Nil for every other outcome.
+  public var failureReason: String?
+  /// True when the last `.failed` check was a connection-level URLError.
+  public var connectionFailure: Bool?
+  /// For `.rateLimited`: when GitHub said to retry, if it said.
+  public var retryAt: Date?
 
-  public init(checkedAt: Date, outcome: Outcome, release: ReleaseInfo?, releaseCheckedAt: Date?) {
+  public init(
+    checkedAt: Date,
+    outcome: Outcome,
+    release: ReleaseInfo?,
+    releaseCheckedAt: Date?,
+    failureReason: String? = nil,
+    connectionFailure: Bool? = nil,
+    retryAt: Date? = nil
+  ) {
     self.checkedAt = checkedAt
     self.outcome = outcome
     self.release = release
     self.releaseCheckedAt = releaseCheckedAt
+    self.failureReason = failureReason
+    self.connectionFailure = connectionFailure
+    self.retryAt = retryAt
+  }
+}
+
+extension UpdateCheckRecord {
+  public static let firewallHint = "A firewall (e.g. Little Snitch) may be blocking iMessage Unsent."
+
+  /// `failureReason` without a trailing period, for embedding in a sentence.
+  public var trimmedFailureReason: String? {
+    guard var reason = failureReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !reason.isEmpty else { return nil }
+    while reason.hasSuffix(".") { reason.removeLast() }
+    return reason
+  }
+
+  /// The firewall hint, only for a connection-level failure.
+  public var connectionHint: String? {
+    outcome == .failed && connectionFailure == true ? Self.firewallHint : nil
   }
 }
 
@@ -242,6 +314,9 @@ public final class UpdateCheckStore: @unchecked Sendable {
   public func store(_ result: ReleaseFetchResult, at date: Date) -> UpdateCheckRecord {
     var next = record ?? UpdateCheckRecord(checkedAt: date, outcome: .failed, release: nil, releaseCheckedAt: nil)
     next.checkedAt = date
+    next.failureReason = nil
+    next.connectionFailure = nil
+    next.retryAt = nil
     switch result {
     case let .release(info):
       next.outcome = .ok
@@ -249,10 +324,13 @@ public final class UpdateCheckStore: @unchecked Sendable {
       next.releaseCheckedAt = date
     case .noRelease:
       next.outcome = .noRelease
-    case .rateLimited:
+    case let .rateLimited(retryAt):
       next.outcome = .rateLimited
-    case .failed:
+      next.retryAt = retryAt
+    case let .failed(reason, connection):
       next.outcome = .failed
+      next.failureReason = reason
+      next.connectionFailure = connection
     }
     record = next
     return next
@@ -261,10 +339,17 @@ public final class UpdateCheckStore: @unchecked Sendable {
 
 // MARK: - Checker
 
-/// Throttled release check. Automatic checks run at most once per
-/// `interval` (24 h) and only while enabled; `checkNow` always runs.
+/// Throttled release check. Automatic checks run only while enabled:
+/// once per `interval` (24 h) after a successful answer, once per
+/// `failedRetryInterval` after a failure, and no sooner than GitHub asked
+/// after a rate limit. `checkNow` always runs.
 public final class UpdateChecker: @unchecked Sendable {
   public static let defaultInterval: TimeInterval = 24 * 60 * 60
+  /// Just under an hour, so every tick of the app's hourly timer retries
+  /// a failed check even when the timer fires a little early.
+  public static let failedRetryInterval: TimeInterval = 55 * 60
+  /// Rate-limit backoff when GitHub sent no reset time.
+  public static let rateLimitedRetryInterval: TimeInterval = 60 * 60
 
   public let store: UpdateCheckStore
   public let appVersion: String
@@ -286,12 +371,28 @@ public final class UpdateChecker: @unchecked Sendable {
     self.now = now
   }
 
-  /// True when automatic checks are on and the last attempt (of any
-  /// outcome, so a rate limit is honoured too) is older than `interval`.
+  /// True when automatic checks are on and the last attempt's backoff
+  /// has passed (see the type comment).
   public func isDue() -> Bool {
     guard store.automaticEnabled else { return false }
-    guard let last = store.record?.checkedAt else { return true }
-    return now().timeIntervalSince(last) >= interval
+    guard let record = store.record else { return true }
+    return now() >= nextDueDate(after: record)
+  }
+
+  /// When an automatic check may run again after `record`.
+  public func nextDueDate(after record: UpdateCheckRecord) -> Date {
+    let last = record.checkedAt
+    switch record.outcome {
+    case .ok, .noRelease:
+      return last.addingTimeInterval(interval)
+    case .failed:
+      return last.addingTimeInterval(min(Self.failedRetryInterval, interval))
+    case .rateLimited:
+      // Honour GitHub's reset time, but never wait longer than `interval`
+      // on a bogus far-future header.
+      let asked = record.retryAt ?? last.addingTimeInterval(Self.rateLimitedRetryInterval)
+      return min(asked, last.addingTimeInterval(interval))
+    }
   }
 
   /// Automatic check: fetches only when due. Never surfaces failures.
@@ -323,7 +424,8 @@ public enum LatestReleaseSnapshot: Equatable, Sendable {
   case neverChecked
   case disabled
   /// Offline, rate-limited or no published release, with nothing cached.
-  case unavailable(String)
+  /// `lastCheck` is the record behind it, for the time/outcome/reason.
+  case unavailable(String, lastCheck: UpdateCheckRecord? = nil)
 }
 
 public protocol LatestReleaseProviding {
@@ -361,11 +463,11 @@ public struct CachedLatestReleaseProvider: LatestReleaseProviding {
     }
     switch record.outcome {
     case .rateLimited:
-      return .unavailable("GitHub's API rate limit was reached")
+      return .unavailable("GitHub's API rate limit was reached", lastCheck: record)
     case .noRelease:
-      return .unavailable("No published release was found")
+      return .unavailable("No published release was found", lastCheck: record)
     case .failed, .ok:
-      return .unavailable("GitHub could not be reached (offline?)")
+      return .unavailable("GitHub could not be reached", lastCheck: record)
     }
   }
 }

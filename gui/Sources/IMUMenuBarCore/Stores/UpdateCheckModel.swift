@@ -23,7 +23,8 @@ public final class UpdateCheckModel: ObservableObject {
     }
   }
 
-  /// Launch / periodic hook. A no-op unless enabled and 24 h have passed.
+  /// Launch / periodic hook. A no-op unless enabled and the backoff for
+  /// the last outcome has passed (24 h after success, ~1 h after failure).
   public func checkIfDue() async {
     guard !isChecking, checker.isDue() else { return }
     isChecking = true
@@ -52,7 +53,14 @@ public final class UpdateCheckModel: ObservableObject {
       case .noRelease:
         return ManualCheckResult(message: "No published release was found.", release: nil)
       case .failed, .ok:
-        return ManualCheckResult(message: "Couldn't reach GitHub to check for updates.", release: nil)
+        guard let reason = record.trimmedFailureReason else {
+          return ManualCheckResult(message: "Couldn't reach GitHub to check for updates.", release: nil)
+        }
+        return ManualCheckResult(
+          message: "Couldn't reach GitHub to check for updates: \(reason).",
+          release: nil,
+          hint: record.connectionHint
+        )
       }
     }
     let status = UpdateStatus.evaluate(appVersion: appVersion, latest: release)
@@ -72,13 +80,16 @@ public final class UpdateCheckModel: ObservableObject {
 }
 
 /// Outcome of "Check for Updates…": a message, plus the release to open
-/// when one is newer than the app.
+/// when one is newer than the app, plus an optional one-line hint (the
+/// firewall hint for connection-level failures).
 public struct ManualCheckResult: Equatable, Sendable {
   public let message: String
   public let release: ReleaseInfo?
+  public let hint: String?
 
-  public init(message: String, release: ReleaseInfo?) {
+  public init(message: String, release: ReleaseInfo?, hint: String? = nil) {
     self.message = message
     self.release = release
+    self.hint = hint
   }
 }

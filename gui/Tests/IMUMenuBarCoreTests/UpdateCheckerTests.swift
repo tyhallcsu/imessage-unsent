@@ -106,8 +106,8 @@ final class UpdateCheckerTests: XCTestCase {
 
   func testFetch_statusMapping() async {
     let cases: [(Int, ReleaseFetchResult)] = [
-      (403, .rateLimited),
-      (429, .rateLimited),
+      (403, .rateLimited(retryAt: nil)),
+      (429, .rateLimited(retryAt: nil)),
       (404, .noRelease),
       (500, .failed("HTTP 500"))
     ]
@@ -120,8 +120,49 @@ final class UpdateCheckerTests: XCTestCase {
 
   func testFetch_offlineIsFailed() async {
     let fetcher = GitHubReleaseFetcher(transport: StubTransport(error: URLError(.notConnectedToInternet)), appVersion: "0.6.8")
-    guard case .failed = await fetcher.fetchLatest(timeout: 10) else {
+    guard case let .failed(reason, connection) = await fetcher.fetchLatest(timeout: 10) else {
       return XCTFail("offline must map to .failed")
+    }
+    XCTAssertEqual(reason, URLError(.notConnectedToInternet).localizedDescription)
+    XCTAssertTrue(connection)
+  }
+
+  func testFetch_connectionLevelClassification() async {
+    let connectionCodes: [URLError.Code] = [
+      .cannotConnectToHost, .notConnectedToInternet, .networkConnectionLost, .timedOut,
+      .secureConnectionFailed, .cannotFindHost, .dnsLookupFailed
+    ]
+    for code in connectionCodes {
+      let fetcher = GitHubReleaseFetcher(transport: StubTransport(error: URLError(code)), appVersion: "0.6.8")
+      guard case .failed(_, connection: true) = await fetcher.fetchLatest(timeout: 10) else {
+        return XCTFail("\(code) should be connection-level")
+      }
+    }
+    for error: Error in [URLError(.badServerResponse), URLError(.cancelled), CocoaError(.fileNoSuchFile)] {
+      let fetcher = GitHubReleaseFetcher(transport: StubTransport(error: error), appVersion: "0.6.8")
+      guard case .failed(_, connection: false) = await fetcher.fetchLatest(timeout: 10) else {
+        return XCTFail("\(error) should not be connection-level")
+      }
+    }
+    let http = GitHubReleaseFetcher(transport: StubTransport(status: 502, body: validBody), appVersion: "0.6.8")
+    let httpResult = await http.fetchLatest(timeout: 10)
+    XCTAssertEqual(httpResult, .failed("HTTP 502", connection: false))
+  }
+
+  func testFetch_rateLimitHeaders() async {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let cases: [([String: String], Date?)] = [
+      (["Retry-After": "120"], now.addingTimeInterval(120)),
+      (["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800003600"], Date(timeIntervalSince1970: 1_800_003_600)),
+      (["Retry-After": "60", "X-RateLimit-Reset": "1800003600"], now.addingTimeInterval(60)),
+      (["Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"], nil),
+      ([:], nil)
+    ]
+    for (headers, expected) in cases {
+      let transport = StubTransport(status: 403, body: Data(), headers: headers)
+      let fetcher = GitHubReleaseFetcher(transport: transport, appVersion: "0.6.8", now: { now })
+      let result = await fetcher.fetchLatest(timeout: 10)
+      XCTAssertEqual(result, .rateLimited(retryAt: expected), "\(headers)")
     }
   }
 
@@ -156,15 +197,130 @@ final class UpdateCheckerTests: XCTestCase {
     XCTAssertEqual(relaunched.cachedStatus(), .updateAvailable(current: "0.6.8", latest: release069))
   }
 
-  func testThrottle_rateLimitIsHonouredFor24h() async {
+  func testThrottle_rateLimitWithoutResetWaitsAnHour() async {
     let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
-    let fetcher = StubFetcher(result: .rateLimited)
+    let fetcher = StubFetcher(result: .rateLimited(retryAt: nil))
     let checker = makeChecker(fetcher: fetcher, clock: clock)
     await checker.checkIfDue()
-    clock.advance(12 * 3600)
+    clock.advance(59 * 60)
+    await checker.checkIfDue()
+    XCTAssertEqual(fetcher.calls, 1, "rate limited, no reset header → wait 1 h")
+    XCTAssertEqual(checker.store.record?.outcome, .rateLimited)
+    clock.advance(60)
+    await checker.checkIfDue()
+    XCTAssertEqual(fetcher.calls, 2)
+  }
+
+  func testThrottle_rateLimitResetIsHonoured() async {
+    let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
+    let reset = clock.now.addingTimeInterval(3 * 3600)
+    let fetcher = StubFetcher(result: .rateLimited(retryAt: reset))
+    let checker = makeChecker(fetcher: fetcher, clock: clock)
+    await checker.checkIfDue()
+    XCTAssertEqual(checker.store.record?.retryAt, reset)
+    clock.advance(2 * 3600)
+    await checker.checkIfDue()
+    XCTAssertEqual(fetcher.calls, 1, "before GitHub's reset time → no fetch")
+    clock.advance(3600)
+    await checker.checkIfDue()
+    XCTAssertEqual(fetcher.calls, 2, "at the reset time → fetch again")
+  }
+
+  func testThrottle_rateLimitFarFutureResetIsCappedAt24h() async {
+    let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
+    let fetcher = StubFetcher(result: .rateLimited(retryAt: clock.now.addingTimeInterval(30 * 86400)))
+    let checker = makeChecker(fetcher: fetcher, clock: clock)
+    await checker.checkIfDue()
+    clock.advance(24 * 3600)
+    XCTAssertTrue(checker.isDue())
+  }
+
+  func testThrottle_failedRetriesAfterBackoffNotBefore() async {
+    let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
+    let fetcher = StubFetcher(result: .failed("Could not connect to the server.", connection: true))
+    let checker = makeChecker(fetcher: fetcher, clock: clock)
     await checker.checkIfDue()
     XCTAssertEqual(fetcher.calls, 1)
-    XCTAssertEqual(checker.store.record?.outcome, .rateLimited)
+
+    clock.advance(30 * 60)
+    XCTAssertFalse(checker.isDue())
+    await checker.checkIfDue()
+    XCTAssertEqual(fetcher.calls, 1, "30 min after a failure → no fetch")
+
+    clock.advance(UpdateChecker.failedRetryInterval - 30 * 60)
+    XCTAssertTrue(checker.isDue())
+    await checker.checkIfDue()
+    XCTAssertEqual(fetcher.calls, 2, "after the backoff → retry")
+    XCTAssertLessThanOrEqual(UpdateChecker.failedRetryInterval, 3600, "the hourly timer must be able to retry")
+  }
+
+  func testThrottle_failedThenOk_backToDaily() async {
+    let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
+    let fetcher = StubFetcher(result: .failed("HTTP 502"))
+    let checker = makeChecker(fetcher: fetcher, clock: clock)
+    await checker.checkIfDue()
+    fetcher.result = .release(release069)
+    clock.advance(3600)
+    await checker.checkIfDue()
+    XCTAssertEqual(fetcher.calls, 2)
+    XCTAssertNil(checker.store.record?.failureReason, "success clears the reason")
+    clock.advance(23 * 3600)
+    XCTAssertFalse(checker.isDue(), "after an ok check the 24 h interval applies")
+    clock.advance(3600)
+    XCTAssertTrue(checker.isDue())
+  }
+
+  func testThrottle_noReleaseWaits24h() async {
+    let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
+    let checker = makeChecker(fetcher: StubFetcher(result: .noRelease), clock: clock)
+    await checker.checkIfDue()
+    clock.advance(23 * 3600)
+    XCTAssertFalse(checker.isDue())
+    clock.advance(3600)
+    XCTAssertTrue(checker.isDue())
+  }
+
+  // MARK: Persistence
+
+  @MainActor
+  func testRecord_oldFormatWithoutNewFieldsDecodes() throws {
+    // A record written by the first release: no failureReason /
+    // connectionFailure / retryAt keys. JSONEncoder's default Date
+    // encoding is seconds since 2001-01-01.
+    let old = #"{"checkedAt":788918400,"outcome":"failed"}"#
+    defaults.set(Data(old.utf8), forKey: UpdateCheckStore.recordKey)
+    let store = UpdateCheckStore(defaults: defaults)
+    let record = try XCTUnwrap(store.record)
+    XCTAssertEqual(record.outcome, .failed)
+    XCTAssertNil(record.failureReason)
+    XCTAssertNil(record.connectionFailure)
+    XCTAssertNil(record.retryAt)
+    XCTAssertNil(record.connectionHint)
+
+    let clock = Clock(record.checkedAt.addingTimeInterval(2 * 3600))
+    let checker = makeChecker(fetcher: StubFetcher(result: .release(release069)), clock: clock)
+    XCTAssertTrue(checker.isDue(), "an old failed record no longer blocks retries for 24 h")
+
+    let manual = UpdateCheckModel.manualResult(record: record, appVersion: "0.6.8")
+    XCTAssertEqual(manual.message, "Couldn't reach GitHub to check for updates.")
+    XCTAssertNil(manual.hint)
+  }
+
+  func testRecord_oldFormatWithReleaseDecodes() throws {
+    let old = #"{"checkedAt":788918400,"outcome":"ok","release":{"tagName":"v0.6.9","htmlURL":"https:\/\/github.com\/tyhallcsu\/imessage-unsent\/releases\/tag\/v0.6.9"},"releaseCheckedAt":788918400}"#
+    defaults.set(Data(old.utf8), forKey: UpdateCheckStore.recordKey)
+    let record = try XCTUnwrap(UpdateCheckStore(defaults: defaults).record)
+    XCTAssertEqual(record.release, release069)
+    XCTAssertNil(record.failureReason)
+  }
+
+  func testStore_persistsFailureReasonRoundTrip() async {
+    let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
+    let checker = makeChecker(fetcher: StubFetcher(result: .failed("HTTP 502")), clock: clock)
+    await checker.checkNow()
+    let reloaded = UpdateCheckStore(defaults: defaults).record
+    XCTAssertEqual(reloaded?.failureReason, "HTTP 502")
+    XCTAssertEqual(reloaded?.connectionFailure, false)
   }
 
   func testAutomaticDisabled_neverFetches_butManualDoes() async {
@@ -193,7 +349,7 @@ final class UpdateCheckerTests: XCTestCase {
     await model.checkIfDue()
     XCTAssertEqual(model.availableUpdate, release069)
 
-    for failure in [ReleaseFetchResult.failed("offline"), .rateLimited] {
+    for failure in [ReleaseFetchResult.failed("offline"), .rateLimited()] {
       fetcher.result = failure
       clock.advance(25 * 3600)
       await model.checkIfDue()
@@ -235,11 +391,37 @@ final class UpdateCheckerTests: XCTestCase {
     await model.checkNow()
     fetcher.result = .failed("offline")
     let offline = await model.checkNow()
-    XCTAssertEqual(offline.message, "Couldn't reach GitHub to check for updates.")
+    XCTAssertEqual(offline.message, "Couldn't reach GitHub to check for updates: offline.")
     XCTAssertNil(offline.release)
-    fetcher.result = .rateLimited
+    XCTAssertNil(offline.hint)
+    fetcher.result = .rateLimited()
     let limited = await model.checkNow()
     XCTAssertTrue(limited.message.contains("rate limit"), limited.message)
+    XCTAssertNil(limited.hint)
+  }
+
+  @MainActor
+  func testManualCheck_reasonAndFirewallHint_forConnectionErrors() async {
+    let reason = URLError(.cannotConnectToHost).localizedDescription
+    let fetcher = StubFetcher(result: .failed(reason, connection: true))
+    let model = UpdateCheckModel(checker: makeChecker(fetcher: fetcher, clock: Clock(Date())))
+    let result = await model.checkNow()
+    let trimmed = reason.hasSuffix(".") ? String(reason.dropLast()) : reason
+    XCTAssertEqual(result.message, "Couldn't reach GitHub to check for updates: \(trimmed).")
+    XCTAssertFalse(result.message.hasSuffix(".."), result.message)
+    XCTAssertEqual(result.hint, "A firewall (e.g. Little Snitch) may be blocking iMessage Unsent.")
+    XCTAssertNil(result.release)
+  }
+
+  @MainActor
+  func testManualCheck_noFirewallHint_forHTTPOrParseErrors() async {
+    for failure in [ReleaseFetchResult.failed("HTTP 502"), .failed("unparseable release JSON")] {
+      let model = UpdateCheckModel(checker: makeChecker(fetcher: StubFetcher(result: failure), clock: Clock(Date())))
+      let result = await model.checkNow()
+      guard case let .failed(reason, _) = failure else { return XCTFail() }
+      XCTAssertEqual(result.message, "Couldn't reach GitHub to check for updates: \(reason).")
+      XCTAssertNil(result.hint, "\(failure)")
+    }
   }
 
   // MARK: Doctor provider
@@ -272,13 +454,24 @@ final class UpdateCheckerTests: XCTestCase {
   }
 
   func testProvider_offlineOrRateLimited_isUnavailable() async {
-    for failure in [ReleaseFetchResult.failed("offline"), .rateLimited, .noRelease] {
+    for failure in [ReleaseFetchResult.failed("offline"), .rateLimited(), .noRelease] {
       defaults.removePersistentDomain(forName: suiteName)
       let checker = makeChecker(fetcher: StubFetcher(result: failure), clock: Clock(Date()))
       guard case .unavailable = await CachedLatestReleaseProvider(checker: checker).latestRelease() else {
         return XCTFail("\(failure) should be .unavailable")
       }
     }
+  }
+
+  func testProvider_failedRecord_carriesLastCheck() async {
+    let clock = Clock(Date(timeIntervalSince1970: 1_800_000_000))
+    let checker = makeChecker(fetcher: StubFetcher(result: .failed("HTTP 502")), clock: clock)
+    await checker.checkNow()
+    let snapshot = await CachedLatestReleaseProvider(checker: checker).latestRelease()
+    guard case let .unavailable(_, lastCheck?) = snapshot else { return XCTFail("\(snapshot)") }
+    XCTAssertEqual(lastCheck.outcome, .failed)
+    XCTAssertEqual(lastCheck.failureReason, "HTTP 502")
+    XCTAssertEqual(lastCheck.checkedAt, clock.now)
   }
 
   // MARK: Helpers
@@ -321,18 +514,20 @@ private final class StubTransport: HTTPTransport, @unchecked Sendable {
   private let status: Int
   private let body: Data
   private let error: Error?
+  private let headers: [String: String]?
   private(set) var requests: [URLRequest] = []
 
-  init(status: Int = 200, body: Data = Data(), error: Error? = nil) {
+  init(status: Int = 200, body: Data = Data(), error: Error? = nil, headers: [String: String]? = nil) {
     self.status = status
     self.body = body
     self.error = error
+    self.headers = headers
   }
 
   func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
     requests.append(request)
     if let error { throw error }
-    let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+    let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
     return (body, response)
   }
 }
