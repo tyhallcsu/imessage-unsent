@@ -568,6 +568,49 @@ final class DefaultHealthCheckerTests: XCTestCase {
     }
   }
 
+  func testLatest_failedCheck_detailShowsTimeOutcomeReasonAndHint() async {
+    let checkedAt = Date(timeIntervalSince1970: 1_800_000_000)
+    let record = UpdateCheckRecord(
+      checkedAt: checkedAt, outcome: .failed, release: nil, releaseCheckedAt: nil,
+      failureReason: "Could not connect to the server.", connectionFailure: true
+    )
+    let env = TestEnvironment.allHealthy()
+    env.latest.snapshot = CachedLatestReleaseProvider.snapshot(from: record)
+    let row = await latestRow(env)
+    XCTAssertEqual(row.severity, .info)
+    let detail = try! XCTUnwrap(row.detail)
+    XCTAssertTrue(detail.contains("2027-01-15T08:00:00Z"), detail)
+    XCTAssertTrue(detail.contains("outcome failed: Could not connect to the server."), detail)
+    XCTAssertTrue(detail.contains("A firewall (e.g. Little Snitch) may be blocking iMessage Unsent."), detail)
+    XCTAssertTrue(detail.contains("retry about every hour"), detail)
+  }
+
+  func testLatest_httpFailure_detailHasReasonButNoFirewallHint() async {
+    let record = UpdateCheckRecord(
+      checkedAt: Date(timeIntervalSince1970: 1_800_000_000), outcome: .failed, release: nil,
+      releaseCheckedAt: nil, failureReason: "HTTP 502", connectionFailure: false
+    )
+    let env = TestEnvironment.allHealthy()
+    env.latest.snapshot = CachedLatestReleaseProvider.snapshot(from: record)
+    let row = await latestRow(env)
+    let detail = try! XCTUnwrap(row.detail)
+    XCTAssertTrue(detail.contains("outcome failed: HTTP 502."), detail)
+    XCTAssertFalse(detail.contains("firewall"), detail)
+  }
+
+  func testLatest_rateLimited_detailShowsRetryTime() async {
+    let record = UpdateCheckRecord(
+      checkedAt: Date(timeIntervalSince1970: 1_800_000_000), outcome: .rateLimited, release: nil,
+      releaseCheckedAt: nil, retryAt: Date(timeIntervalSince1970: 1_800_003_600)
+    )
+    let env = TestEnvironment.allHealthy()
+    env.latest.snapshot = CachedLatestReleaseProvider.snapshot(from: record)
+    let row = await latestRow(env)
+    let detail = try! XCTUnwrap(row.detail)
+    XCTAssertTrue(detail.contains("outcome rateLimited"), detail)
+    XCTAssertTrue(detail.contains("retry after 2027-01-15T09:00:00Z"), detail)
+  }
+
   func testDaemonVersion_predatesVersionFlag_isWarn() async {
     let env = TestEnvironment.allHealthy()
     env.versionProbe.result = .predatesVersionFlag

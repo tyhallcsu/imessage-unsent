@@ -111,6 +111,9 @@ struct MenuBarContentView: View {
         NSWorkspace.shared.open(release.htmlURL)
       }
     } else {
+      if let hint = result.hint {
+        alert.informativeText = hint
+      }
       alert.addButton(withTitle: "OK")
       alert.runModal()
     }

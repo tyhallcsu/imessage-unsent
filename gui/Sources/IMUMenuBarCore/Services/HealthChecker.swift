@@ -954,11 +954,11 @@ public final class DefaultHealthChecker: HealthChecking {
         summary: "Skipped — automatic update checks are off",
         detail: "Turn on Settings → Updates → Check for updates automatically, or use Check for Updates… in the menu bar."
       )
-    case let .unavailable(reason):
+    case let .unavailable(reason, lastCheck):
       return HealthCheck(
         id: id, category: .daemon, order: order, severity: .info, title: title,
         summary: "Could not check for the latest release",
-        detail: "\(reason). This is not an error; the check will retry later."
+        detail: Self.unavailableDetail(reason: reason, lastCheck: lastCheck)
       )
     }
 
@@ -1000,6 +1000,36 @@ public final class DefaultHealthChecker: HealthChecking {
       summary: "App v\(appVersion.trimmingPrefixV())\(daemonPart) at the latest release (\(release.displayVersion))",
       detail: checkedLine
     )
+  }
+
+  /// Detail for an `app.latest` row with no known release: the last
+  /// check's time, outcome and error text, and when it retries.
+  static func unavailableDetail(reason: String, lastCheck: UpdateCheckRecord?) -> String {
+    guard let record = lastCheck else {
+      return "\(reason). This is not an error; the check will retry later."
+    }
+    var lines = ["\(reason). This is not an error."]
+    var last = "Last check: \(isoFormatter.string(from: record.checkedAt)), outcome \(record.outcome.rawValue)"
+    if let why = record.trimmedFailureReason {
+      last += ": \(why)"
+    }
+    lines.append(last + ".")
+    if let hint = record.connectionHint {
+      lines.append(hint)
+    }
+    switch record.outcome {
+    case .failed:
+      lines.append("Automatic checks retry about every hour.")
+    case .rateLimited:
+      if let retryAt = record.retryAt {
+        lines.append("Automatic checks retry after \(isoFormatter.string(from: retryAt)).")
+      } else {
+        lines.append("Automatic checks retry in about an hour.")
+      }
+    case .ok, .noRelease:
+      lines.append("Automatic checks retry within a day.")
+    }
+    return lines.joined(separator: "\n")
   }
 
   private static let isoFormatter: ISO8601DateFormatter = {
