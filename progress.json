@@ -217,6 +217,10 @@
     { "id": 71, "task": "Close D-12 pid-reuse race in BoundedProcessRunner", "status": "done", "evidence": "#242 merged df129b4: proc_pidinfo start-time check before kill/killpg; 5 tests; shipped in v0.6.7" },
     { "id": 72, "task": "Make watcher-to-detector latency test reliable (roadmap 65)", "status": "done", "evidence": "#243 merged bd05b2a: in-process insert, median of 5, 500 ms kept; shipped in v0.6.7" },
     { "id": 73, "task": "Measure whether real detection is FSEvents- or poll-driven (Messages holds chat.db-wal open)", "status": "done", "evidence": "poll-driven: FSEvents 0/50 open-writer writes; #247 merged fc73fe0 adds kqueue vnode watch (50/50, median 1 ms); unreleased, not yet verified on real Messages" },
-    { "id": 74, "task": "Cut and install v0.6.7", "status": "done", "evidence": "#245 6447443; tag v0.6.7 published 2026-12-29 09:29Z, 6 assets; installed; FDA granted 09:56Z, 0 errors, Doctor clean" }
+    { "id": 74, "task": "Cut and install v0.6.7", "status": "done", "evidence": "#245 6447443; tag v0.6.7 published 2026-12-29 09:29Z, 6 assets; installed; FDA granted 09:56Z, 0 errors, Doctor clean" },
+    { "id": 75, "task": "Cut and install v0.6.8 (#247 kqueue WAL watch)", "status": "done", "evidence": "#249 fc29d70; published 2026-12-29 11:37Z; installed; FDA granted 2027-01-01 03:18Z, 0 errors" },
+    { "id": 76, "task": "New-release check in the app + Doctor version mismatch", "status": "done", "evidence": "#250 d411090 (another session)" },
+    { "id": 77, "task": "Update check: retry failed checks sooner, show why they failed", "status": "done", "evidence": "#251 84c3d54; installed local build records ok" },
+    { "id": 78, "task": "Verify ~250 ms detection on one real unsend", "status": "todo", "evidence": "needs a real unsend" }
   ]
 }

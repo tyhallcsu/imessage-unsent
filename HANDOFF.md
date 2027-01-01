@@ -9,6 +9,14 @@ everything** — this file is a lead, not a fact.
 - **Full detail:** [`docs/PROGRESS.md`](docs/PROGRESS.md) ·
   [`docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md`](docs/handoffs/IMESSAGE-UNSENT_COMPLETION_TRACKER_2026-08-04.md)
 
+## Status 2027-01-01 — v0.6.8 installed; new-release check works
+
+- **v0.6.8** (#249 `fc29d70`, tag published 2026-12-29 11:37Z as Latest; first macOS job cancelled for runner capacity, re-run green): ships #247 (kqueue WAL watch).
+- **#250 (`d411090`, merged 2026-12-31 by another session):** menu-bar new-release check (GitHub `releases/latest`, unauthenticated, launch + daily, Settings toggle default on, documented in SECURITY.md) and App Doctor `daemon.version` warns on a mismatch in either direction plus a new `app.latest` row.
+- **#251 (`84c3d54`):** on a real install every launch recorded `failed` — a local firewall (Little Snitch) was blocking the app's connection, while the same code succeeded from a test process. Two defects hid it: a failed check blocked retries for 24 h, and the error text was dropped. Now: retry after 55 min on failure (24 h after ok/noRelease; rate limits honour Retry-After/X-RateLimit-Reset, capped 24 h); `failureReason`/`connectionFailure`/`retryAt` persisted (old records still decode) and shown in "Check for Updates…" and Doctor, with a firewall hint for connection-level URLErrors.
+- **Installed here:** daemon v0.6.8 (from the tag); app built locally from main with `scripts/build-release.sh v0.6.8-main.84c3d54` (unreleased #250/#251). Update check recorded `ok` (latest v0.6.8). Full Disk Access was never saved after the 2026-12-29 install, so the daemon logged permission errors until 2027-01-01 03:18:13Z (`auth_value=2`); restarted 03:18:19Z, 0 errors, `make doctor` no WARN/FAIL.
+- **Still to verify:** one real unsend to confirm ~250 ms detection with the kqueue watch.
+
 ## Status 2026-12-29 (midday) — detection no longer poll-driven (#247, unreleased)
 
 - **#247 (`fc73fe0`), roadmap 73:** real unsend detection was poll-driven. FSEvents reports a content change only when the writing fd closes; Messages keeps one SQLite connection (and its `chat.db-wal` fd) open, so FSEvents saw 0/50 synthetic open-writer writes in every variant. A kqueue vnode source (`DispatchSource.makeFileSystemObjectSource`, `.write/.extend/.attrib/.delete/.rename/.revoke`) on the WAL caught 50/50 (median 1 ms); the 1 Hz poll alone has median 498 ms. FSWatcher now uses the kqueue watch as the primary signal, re-arms it when the WAL is replaced, and keeps FSEvents and the 1 Hz poll. Expected daemon detection ~250 ms (coalesce delay) instead of 0.75–1.25 s. 4 new tests (open-writer median < 300 ms; poll-only fallback; rename-over re-arm; truncation). CLAUDE.md gotcha and `docs/architecture.md` updated.
